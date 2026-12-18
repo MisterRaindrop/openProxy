@@ -1174,6 +1174,20 @@ private struct ProxyEditorSheet: View {
         isNonLoopbackWithAuth && !allowPlaintextRemoteAuth
     }
 
+    private var canReuseHy2Secret: Bool {
+        guard hasStoredManagedSecrets, let existing = editingProxy?.hysteria2 else { return false }
+        let hostMatches = hy2ServerHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            == existing.serverHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return hostMatches && parsedHy2Port == existing.serverPort
+    }
+
+    private var canReuseVlessSecrets: Bool {
+        guard hasStoredManagedSecrets, let existing = editingProxy?.vlessReality else { return false }
+        let hostMatches = vlessServerHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            == existing.serverHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return hostMatches && parsedVlessPort == existing.serverPort
+    }
+
     private var canSave: Bool {
         guard !viewModel.isSavingProxy, parsedPort != nil else { return false }
         if quotaEnabled && parsedQuotaLimitBytes == nil {
@@ -1185,12 +1199,10 @@ private struct ProxyEditorSheet: View {
                 && parsedSSHRemotePort != nil
                 && !sshUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .hysteria2:
-            let canReuseHy2Secret = hasStoredManagedSecrets && editingProxy?.isHysteria2 == true
             return !hy2ServerHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && parsedHy2Port != nil
                 && (!hy2Password.isEmpty || canReuseHy2Secret)
         case .vlessReality:
-            let canReuseVlessSecrets = hasStoredManagedSecrets && editingProxy?.isVLESSReality == true
             return !vlessServerHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && parsedVlessPort != nil
                 && (!vlessUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || canReuseVlessSecrets)
@@ -1379,14 +1391,21 @@ private struct ProxyEditorSheet: View {
 
                             GridRow {
                                 fieldLabel(L10n.t("认证密码", "Password"))
-                                SecureField(
-                                    (hasStoredManagedSecrets && editingProxy?.isHysteria2 == true)
-                                        ? L10n.t("已保存在 Keychain（留空保持不变）", "Saved in Keychain (leave blank to keep)")
-                                        : L10n.t("必填，将安全保存至 macOS Keychain", "Required, stored securely in macOS Keychain"),
-                                    text: $hy2Password
-                                )
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12.5, design: .monospaced))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    SecureField(
+                                        canReuseHy2Secret
+                                            ? L10n.t("已保存在 Keychain（留空保持不变）", "Saved in Keychain (leave blank to keep)")
+                                            : L10n.t("必填，将安全保存至 macOS Keychain", "Required, stored securely in macOS Keychain"),
+                                        text: $hy2Password
+                                    )
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12.5, design: .monospaced))
+                                    if hasStoredManagedSecrets && editingProxy?.isHysteria2 == true && !canReuseHy2Secret {
+                                        Text(L10n.t("已更改服务器地址或端口，需重新输入认证密码（禁止跨节点复用旧密钥）", "Server host or port changed — re-enter password (old Keychain secret will not be reused)"))
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(Color(nsColor: .systemOrange))
+                                    }
+                                }
                             }
 
                             GridRow {
@@ -1479,14 +1498,21 @@ private struct ProxyEditorSheet: View {
 
                             GridRow {
                                 fieldLabel("UUID")
-                                SecureField(
-                                    (hasStoredManagedSecrets && editingProxy?.isVLESSReality == true)
-                                        ? L10n.t("已保存在 Keychain（留空保持不变）", "Saved in Keychain (leave blank to keep)")
-                                        : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
-                                    text: $vlessUUID
-                                )
-                                    .textFieldStyle(.roundedBorder)
-                                    .font(.system(size: 12, design: .monospaced))
+                                VStack(alignment: .leading, spacing: 3) {
+                                    SecureField(
+                                        canReuseVlessSecrets
+                                            ? L10n.t("已保存在 Keychain（留空保持不变）", "Saved in Keychain (leave blank to keep)")
+                                            : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+                                        text: $vlessUUID
+                                    )
+                                        .textFieldStyle(.roundedBorder)
+                                        .font(.system(size: 12, design: .monospaced))
+                                    if hasStoredManagedSecrets && editingProxy?.isVLESSReality == true && !canReuseVlessSecrets {
+                                        Text(L10n.t("已更改服务器地址或端口，需重新输入 UUID 与公钥（禁止跨节点复用旧密钥）", "Server host or port changed — re-enter UUID & public key (old Keychain secrets will not be reused)"))
+                                            .font(.system(size: 10.5))
+                                            .foregroundStyle(Color(nsColor: .systemOrange))
+                                    }
+                                }
                             }
 
                             GridRow {
@@ -1499,7 +1525,7 @@ private struct ProxyEditorSheet: View {
                             GridRow {
                                 fieldLabel("Public Key")
                                 SecureField(
-                                    (hasStoredManagedSecrets && editingProxy?.isVLESSReality == true)
+                                    canReuseVlessSecrets
                                         ? L10n.t("已保存在 Keychain（留空保持不变）", "Saved in Keychain (leave blank to keep)")
                                         : L10n.t("必填，服务端 REALITY 公钥（存 Keychain）", "Required server REALITY public key (Keychain)"),
                                     text: $vlessPublicKey
@@ -1512,7 +1538,7 @@ private struct ProxyEditorSheet: View {
                                 fieldLabel("Short ID")
                                 HStack(spacing: 8) {
                                     TextField(
-                                        (hasStoredManagedSecrets && editingProxy?.isVLESSReality == true)
+                                        canReuseVlessSecrets
                                             ? L10n.t("留空保持 Keychain 原值", "Leave blank to keep Keychain value")
                                             : L10n.t("例如：a1b2c3d4（可选）", "e.g. a1b2c3d4 (optional)"),
                                         text: $vlessShortID

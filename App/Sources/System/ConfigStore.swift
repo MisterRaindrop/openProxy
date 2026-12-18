@@ -41,11 +41,13 @@ actor ConfigStore: ConfigEditing {
         next.ownerUID = getuid()
         next.revision = max(previous + 1, config.revision)
         let data = try Self.encode(next)
-        try FileManager.default.createDirectory(
+        let manager = FileManager.default
+        try manager.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
         try data.write(to: fileURL, options: .atomic)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
         return next
     }
 

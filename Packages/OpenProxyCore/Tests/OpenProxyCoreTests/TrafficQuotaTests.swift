@@ -334,6 +334,25 @@ struct TrafficQuotaTests {
         ))
     }
 
+    @Test("Quota bypass requires an unexpired deadline and the policy's current billing period")
+    func bypassValidity() {
+        var policy = ProxyQuotaPolicy(isEnabled: true, resetDayOfMonth: 15)
+        var baseline = ProxyTrafficBaseline(proxyID: UUID(), periodKey: "2026-11-15", isQuotaBypassed: true)
+        #expect(!policy.isBypassValid(for: baseline, now: now, calendar: calendar))
+        baseline.validUntil = now
+        #expect(!policy.isBypassValid(for: baseline, now: now, calendar: calendar))
+        baseline.validUntil = date(2026, 12, 15)
+        #expect(policy.isBypassValid(for: baseline, now: now, calendar: calendar))
+
+        policy.resetDayOfMonth = 1
+        #expect(!policy.isBypassValid(for: baseline, now: now, calendar: calendar))
+        policy.resetDayOfMonth = 15
+        baseline.validUntil = date(2027, 1, 15)
+        #expect(!policy.isBypassValid(for: baseline, now: date(2026, 12, 15), calendar: calendar))
+        baseline.isQuotaBypassed = false
+        #expect(!policy.isBypassValid(for: baseline, now: now, calendar: calendar))
+    }
+
     @Test("A custom reset day expires the bypass and only bills new traffic to the next period")
     func periodRollover() {
         let endpoint = proxy(ProxyQuotaPolicy(isEnabled: true, monthlyLimitBytes: 10, resetDayOfMonth: 15))

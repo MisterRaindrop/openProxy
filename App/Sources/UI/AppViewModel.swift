@@ -673,12 +673,13 @@ public final class AppViewModel {
         }
     }
 
-    public func refreshTrafficUsageNow() async {
-        guard let trafficObserver else { return }
+    @discardableResult
+    public func refreshTrafficUsageNow() async -> Bool {
+        guard tunnelState.isRunning, let trafficObserver else { return true }
         trafficFetchGeneration &+= 1
         let generation = trafficFetchGeneration
         guard let snapshot = try? await trafficObserver.fetchTrafficUsage(),
-              !Task.isCancelled, generation == trafficFetchGeneration else { return }
+              !Task.isCancelled, generation == trafficFetchGeneration else { return false }
         currentTrafficSessionID = snapshot.sessionID
 
         // Clearing the file must not turn a cumulative session replay into new usage.
@@ -711,6 +712,7 @@ public final class AppViewModel {
         if !isSyncingConfig, !previouslyExceeded.isSubset(of: exceededProxyIDs) {
             await reconcileManagedTunnels()
         }
+        return true
     }
 
     private func notifyQuotaMilestones() {
@@ -737,13 +739,23 @@ public final class AppViewModel {
         if !messages.isEmpty { showToast(messages.joined(separator: "\n")) }
     }
 
+    private func prepareTrafficReset() async -> Bool {
+        let refreshed = await refreshTrafficUsageNow()
+        if !refreshed {
+            showToast(L10n.t(
+                "无法同步系统扩展实时流量，请稍后重试重置",
+                "Could not sync live traffic from the system extension; reset cancelled"
+            ))
+        }
+        return refreshed
+    }
+
     public func resetProxyTraffic(for proxyID: ProxyID) async {
         guard !trafficLedgerLoadFailed else {
             bannerErrorMessage = unreadableLedgerMessage
             return
         }
-        guard let proxy = config.proxy(id: proxyID) else { return }
-        if tunnelState.isRunning { await refreshTrafficUsageNow() }
+        guard let proxy = config.proxy(id: proxyID), await prepareTrafficReset() else { return }
         trafficLedger.resetCurrentPeriod(for: proxy)
         await applyTrafficChange(L10n.t(
             "已重置「\(proxy.name)」本期流量", "Reset traffic for \"\(proxy.name)\" for this period"
@@ -766,7 +778,7 @@ public final class AppViewModel {
     }
 
     public func clearAllTrafficLedger() async {
-        if tunnelState.isRunning { await refreshTrafficUsageNow() }
+        guard await prepareTrafficReset() else { return }
         if !trafficLedger.sessionWatermarks.isEmpty {
             clearedSessionWatermarks = trafficLedger.sessionWatermarks
         }
@@ -1352,6 +1364,17 @@ public final class AppViewModel {
         return try? JSONDecoder().decode(ManagedTunnelSecrets.self, from: Data(value.utf8))
     }
 
+    private static func needsManagedSecrets(hysteria2: Hysteria2Config?, vlessReality: VLESSRealityConfig?) -> Bool {
+        if let hysteria2 {
+            return hysteria2.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if let vlessReality {
+            return vlessReality.uuid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || vlessReality.publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        return false
+    }
+
     @discardableResult
     public func saveProxy(
         editingID: ProxyID?,
@@ -1422,22 +1445,35 @@ public final class AppViewModel {
         var vlessReality = vlessReality
         let suppliedSecrets = !(hysteria2?.password ?? "").isEmpty || !(vlessReality?.uuid ?? "").isEmpty
             || !(vlessReality?.publicKey ?? "").isEmpty || !(vlessReality?.shortID ?? "").isEmpty
-        if let existing, existing.isHysteria2, hysteria2?.password.isEmpty == true {
-            hysteria2?.password = loadManagedSecrets(for: existing)?.hysteria2Password
-                ?? existing.hysteria2?.password ?? ""
+
+        // The loopback listener can stay the same while the remote server or tunnel type changes.
+        func normalizedHost(_ host: String?) -> String? {
+            host?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         }
-        if let hysteria2 {
-            guard !hysteria2.serverHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                  hysteria2.serverPort > 0,
-                  !hysteria2.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        let managedEndpointChanged: Bool
+        if let hy2 = hysteria2 {
+            let previous = existing?.hysteria2
+            managedEndpointChanged = normalizedHost(previous?.serverHost) != normalizedHost(hy2.serverHost)
+                || previous?.serverPort != hy2.serverPort
+        } else if let vless = vlessReality {
+            let previous = existing?.vlessReality
+            managedEndpointChanged = normalizedHost(previous?.serverHost) != normalizedHost(vless.serverHost)
+                || previous?.serverPort != vless.serverPort
+        } else {
+            managedEndpointChanged = false
+        }
+        if managedEndpointChanged {
+            guard !Self.needsManagedSecrets(hysteria2: hysteria2, vlessReality: vlessReality) else {
                 showToast(L10n.t(
-                    "请填写 Hysteria 2 服务器地址、有效端口和密码",
-                    "Enter the Hysteria 2 server host, a valid port, and a password"
+                    "更换服务器地址或端口后，请重新输入认证密钥",
+                    "Re-enter authentication secrets after changing server host or port"
                 ))
                 return false
             }
-        }
-        if let existing, let previous = existing.vlessReality, var reality = vlessReality {
+        } else if let existing, existing.isHysteria2, hysteria2?.password.isEmpty == true {
+            hysteria2?.password = loadManagedSecrets(for: existing)?.hysteria2Password
+                ?? existing.hysteria2?.password ?? ""
+        } else if let existing, let previous = existing.vlessReality, var reality = vlessReality {
             let stored = loadManagedSecrets(for: existing)
             if reality.uuid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 reality.uuid = stored?.vlessUUID ?? previous.uuid
@@ -1449,6 +1485,17 @@ public final class AppViewModel {
                 reality.shortID = stored?.vlessShortID ?? previous.shortID
             }
             vlessReality = reality
+        }
+        if let hysteria2 {
+            guard !hysteria2.serverHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  hysteria2.serverPort > 0,
+                  !hysteria2.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                showToast(L10n.t(
+                    "请填写 Hysteria 2 服务器地址、有效端口和密码",
+                    "Enter the Hysteria 2 server host, a valid port, and a password"
+                ))
+                return false
+            }
         }
         if let vlessReality {
             let required = [vlessReality.serverHost, vlessReality.uuid, vlessReality.publicKey, vlessReality.sni]
@@ -2291,41 +2338,47 @@ public final class AppViewModel {
         }
     }
 
-    public func copyRedactedDiagnostics(event: ConnectionEvent) {
-        let lines: [String] = [
+    // Only emit a parsed port. An unbracketed IPv6 address can end in a numeric hextet.
+    private static func redactedDestination(_ destination: String) -> String {
+        guard let match = destination.wholeMatch(of: /(?:\[[^\]\s]+\]|[^:\[\]\s]+):([0-9]{1,5})/),
+              let port = UInt16(match.1), port > 0 else {
+            return "<redacted-destination>"
+        }
+        return "<redacted-host>:\(port)"
+    }
+
+    // App names, labels, paths and free-form reasons may all contain private routing data.
+    func formattedDiagnosticSummary(for event: ConnectionEvent) -> String {
+        let destination = Self.redactedDestination(event.destination)
+        return [
             L10n.t("OpenProxy 连接诊断摘要（已脱敏）", "OpenProxy Connection Diagnostics (Redacted)"),
             L10n.t("时间：\(FormatHelpers.timestampString(event.timestamp))", "Time: \(FormatHelpers.timestampString(event.timestamp))"),
-            L10n.t("应用：\(event.appName)", "App: \(event.appName)"),
-            L10n.t("进程路径：\(FormatHelpers.redactPath(event.processPath))", "Process Path: \(FormatHelpers.redactPath(event.processPath))"),
-            L10n.t("签名标识：\(event.signingIdentifier ?? "无")", "Signing ID: \(event.signingIdentifier ?? "None")"),
+            L10n.t("应用：<redacted-app>", "App: <redacted-app>"),
             L10n.t("协议：\(event.transport.rawValue.uppercased())", "Protocol: \(event.transport.rawValue.uppercased())"),
-            L10n.t("目标地址：\(event.destination)", "Destination: \(event.destination)"),
-            L10n.t("目标来源：\(event.destinationSource)", "Destination Source: \(event.destinationSource)"),
-            L10n.t("动作 / 出口：\(event.action.displayLabel) · \(event.outletLabel)", "Action / Outlet: \(event.action.displayLabel) · \(event.outletLabel)"),
-            L10n.t("命中或失败原因：\(event.reason)", "Match / Failure Reason: \(event.reason)"),
-            event.failureReason.map { L10n.t("失败详情：\($0.localizedSummary) (\($0.rawValue))", "Failure Details: \($0.localizedSummary) (\($0.rawValue))") },
-            event.latencyMs.map { L10n.t("耗时：\($0) ms", "Latency: \($0) ms") }
-        ].compactMap { $0 }
+            L10n.t("目标地址：\(destination)", "Destination: \(destination)"),
+            L10n.t("动作：\(event.action.displayLabel)", "Action: \(event.action.displayLabel)"),
+            event.failureReason.map { L10n.t("失败类别：\($0.rawValue)", "Failure category: \($0.rawValue)") }
+        ].compactMap { $0 }.joined(separator: "\n")
+    }
 
-        copyToPasteboard(lines.joined(separator: "\n"))
+    public func copyRedactedDiagnostics(event: ConnectionEvent) {
+        copyToPasteboard(formattedDiagnosticSummary(for: event))
         showToast(L10n.t("已复制脱敏诊断摘要", "Copied redacted diagnostics"))
     }
 
-    public func copyRedactedDiagnostics(activeFlow: ActiveFlowInfo) {
-        let lines: [String] = [
+    func formattedDiagnosticSummary(for activeFlow: ActiveFlowInfo) -> String {
+        let destination = Self.redactedDestination(activeFlow.destination)
+        return [
             L10n.t("OpenProxy 活跃连接摘要（已脱敏）", "OpenProxy Active Flow Summary (Redacted)"),
             L10n.t("开始时间：\(FormatHelpers.timestampString(activeFlow.startedAt))", "Started At: \(FormatHelpers.timestampString(activeFlow.startedAt))"),
-            L10n.t("应用：\(activeFlow.appName)", "App: \(activeFlow.appName)"),
-            L10n.t("进程路径：\(FormatHelpers.redactPath(activeFlow.processPath))", "Process Path: \(FormatHelpers.redactPath(activeFlow.processPath))"),
+            L10n.t("应用：<redacted-app>", "App: <redacted-app>"),
             L10n.t("协议：\(activeFlow.transport.rawValue.uppercased())", "Protocol: \(activeFlow.transport.rawValue.uppercased())"),
-            L10n.t("目标地址：\(activeFlow.destination)", "Destination: \(activeFlow.destination)"),
-            L10n.t("出口：\(activeFlow.outletLabel)", "Outlet: \(activeFlow.outletLabel)"),
-            L10n.t(
-                "流量：上行 \(FormatHelpers.byteString(activeFlow.bytesUp)) / 下行 \(FormatHelpers.byteString(activeFlow.bytesDown))",
-                "Traffic: Up \(FormatHelpers.byteString(activeFlow.bytesUp)) / Down \(FormatHelpers.byteString(activeFlow.bytesDown))"
-            )
-        ]
-        copyToPasteboard(lines.joined(separator: "\n"))
+            L10n.t("目标地址：\(destination)", "Destination: \(destination)")
+        ].joined(separator: "\n")
+    }
+
+    public func copyRedactedDiagnostics(activeFlow: ActiveFlowInfo) {
+        copyToPasteboard(formattedDiagnosticSummary(for: activeFlow))
         showToast(L10n.t("已复制脱敏连接摘要", "Copied redacted flow summary"))
     }
 
@@ -2369,6 +2422,10 @@ public final class AppViewModel {
         try ConfigCodec.exportSanitizedJSON(config)
     }
 
+    public func exportPrivacyRedactedConfigData() throws -> Data {
+        try ConfigCodec.exportPrivacyRedactedJSON(config)
+    }
+
     private static let maxImportBytes = 2 * 1024 * 1024
 
     private static func importValidationError(_ config: RoutingConfig) -> String? {
@@ -2388,6 +2445,12 @@ public final class AppViewModel {
             }
             // Decoding as UInt16 already enforces the upper bound.
             guard proxy.port > 0, proxy.managedRemotePort != 0 else { return invalidPort }
+            if let host = proxy.managedRemoteHost, host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return L10n.t("导入失败：托管隧道的服务器地址不能为空", "Import failed: managed tunnels require a server host")
+            }
+            if let ssh = proxy.sshTunnel, ssh.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return L10n.t("导入失败：请在配置中补全 SSH 用户名", "Import failed: add the missing SSH username to the configuration")
+            }
             if proxy.isManagedTunnel, !localPorts.insert(proxy.port).inserted {
                 return L10n.t(
                     "导入失败：多个托管隧道使用本地端口 \(proxy.port)",
@@ -2433,6 +2496,10 @@ public final class AppViewModel {
                 }
             }
             let sanitizedImport = decoded
+            // Check before persistence moves any supplied secrets into Keychain.
+            let missingSecretsCount = sanitizedImport.proxies.count {
+                Self.needsManagedSecrets(hysteria2: $0.hysteria2, vlessReality: $0.vlessReality)
+            }
             let didSave = await persistAndApply(syncActiveProfile: false, afterSave: {
                 // An imported endpoint may reuse a local ID with new or missing credentials.
                 await singBoxTunnels.stopAll()
@@ -2441,10 +2508,17 @@ public final class AppViewModel {
                 cfg.ownerUID = getuid()
             }
             guard didSave else { return }
-            showToast(L10n.t(
-                "已导入配置：\(sanitizedImport.proxies.count) 个代理、\(sanitizedImport.appRules.count) 个应用、\(sanitizedImport.domainRules.count) 条规则（凭据需重新配置）",
-                "Imported \(sanitizedImport.proxies.count) proxy/proxies, \(sanitizedImport.appRules.count) app(s), \(sanitizedImport.domainRules.count) rule(s) (re-enter credentials if required)"
-            ))
+            if missingSecretsCount > 0 {
+                showToast(L10n.t(
+                    "配置已导入。请为 \(missingSecretsCount) 个缺少凭据的托管隧道重新输入认证密钥",
+                    "Configuration imported. Re-enter authentication secrets for \(missingSecretsCount) managed tunnel(s) missing credentials."
+                ))
+            } else {
+                showToast(L10n.t(
+                    "已导入配置：\(sanitizedImport.proxies.count) 个代理、\(sanitizedImport.appRules.count) 个应用、\(sanitizedImport.domainRules.count) 条规则（如需认证，请重新配置凭据）",
+                    "Imported \(sanitizedImport.proxies.count) proxy/proxies, \(sanitizedImport.appRules.count) app(s), \(sanitizedImport.domainRules.count) rule(s) (re-enter credentials if required)"
+                ))
+            }
         } catch is DecodingError {
             bannerErrorMessage = L10n.t(
                 "导入失败：请检查 JSON 格式及端口范围（1–65535）",

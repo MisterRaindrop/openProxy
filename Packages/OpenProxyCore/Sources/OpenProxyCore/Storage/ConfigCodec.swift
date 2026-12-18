@@ -27,6 +27,7 @@ public enum ConfigCodec {
     /// For public reports. Keep rule structure and proxy references while removing private targets.
     public static func exportPrivacyRedactedJSON(_ config: RoutingConfig) throws -> Data {
         var redacted = sanitizedForExport(config)
+        redacted.ownerUID = 0
         let host = "redacted.invalid"
         for index in redacted.proxies.indices {
             redacted.proxies[index].name = "proxy-\(index + 1)"

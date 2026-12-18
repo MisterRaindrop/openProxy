@@ -20,6 +20,7 @@ export-sanitized preserves routing targets for migration. Use export-redacted fo
 traffic-stats reports saved current-period usage and the five busiest apps per proxy.
 Dry-run evaluates rules offline without opening network connections.
 --mcp runs a newline-delimited JSON-RPC 2.0 MCP server over stdio.
+Both MCP export tools return privacy-redacted JSON. openproxy_list_rules returns the configured rules without redaction.
 """
 
 private typealias Object = [String: Any]
@@ -293,9 +294,10 @@ private enum MCP {
     // Explicit allowlist: adding another CLI command never exposes it to MCP.
     private static let tools: [(name: String, command: Command, description: String)] = [
         ("openproxy_status", .status, "Query saved OpenProxy configuration summary and system extension installation state"),
-        ("openproxy_list_rules", .listRules, "List domain, IP/CIDR, and port routing rules in evaluation order"),
+        ("openproxy_list_rules", .listRules, "List routing rules in evaluation order, including unredacted domains, IP/CIDR targets, and ports."),
         ("openproxy_dry_run", .dryRun, "Evaluate routing rules offline for an app and target host/port/protocol without network access"),
-        ("openproxy_export_sanitized", .exportSanitized, "Export routing configuration JSON with proxy credentials stripped (hosts, app paths, and rules remain)")
+        ("openproxy_export_redacted", .exportRedacted, "Export privacy-redacted JSON for public reports. Removes credentials and domain rules and masks proxy hosts, app paths, and signing IDs."),
+        ("openproxy_export_sanitized", .exportRedacted, "Alias of openproxy_export_redacted. Returns the same privacy-redacted JSON. Use the local CLI export-sanitized command for migration.")
     ]
 
     private static func schema(for command: Command) -> Object {

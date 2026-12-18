@@ -107,7 +107,7 @@ struct ManagedTunnelTests {
         }
     }
 
-    @Test("Extension configuration keeps managed endpoints and ordinary proxy auth without tunnel secrets")
+    @Test("Extension configuration keeps active rules and proxy auth without profiles or managed secrets")
     func extensionRedaction() throws {
         let ordinary = ProxyEndpoint(
             name: "Ordinary", proto: .httpConnect, host: "proxy.example", port: 3128,
@@ -122,10 +122,21 @@ struct ManagedTunnelTests {
             managed[index].credentialKey = "managed-ref"
             #expect(!managed[index].requiresAuth)
         }
-        let config = RoutingConfig(proxies: managed + [ordinary])
+        let rule = AppRule(displayName: "Browser", target: .signingIdentifier("test.browser"), outlet: .proxy(hy2.id))
+        let active = RoutingProfile(name: "Home profile", ssidTriggers: ["Home Wi-Fi"], appRules: [rule])
+        let inactive = RoutingProfile(name: "Work profile", ssidTriggers: ["Office Wi-Fi"])
+        let config = RoutingConfig(
+            ownerUID: 1234, proxies: managed + [ordinary], appRules: [rule],
+            profiles: [active, inactive], activeProfileID: active.id
+        )
         let redacted = config.redactedForExtension()
+        #expect(redacted.profiles.isEmpty)
+        #expect(redacted.activeProfileID == nil)
+        #expect(redacted.appRules == [rule])
+        #expect(redacted.ownerUID == config.ownerUID)
         let json = String(decoding: try ConfigCodec.encode(redacted), as: UTF8.self)
         for value in [
+            active.id.uuidString, inactive.id.uuidString, active.name, inactive.name, "Home Wi-Fi", "Office Wi-Fi",
             "test-password", "test-uuid", "test-key", "ab12cd34", "tls.example", "cover.example",
             "alice", "id_ed25519", "legacy-user", "managed-ref"
         ] {
@@ -167,7 +178,7 @@ struct ManagedTunnelTests {
         #expect(sanitized == expected)
     }
 
-    @Test("Public reports redact proxy details, rule targets and nested profiles")
+    @Test("Public reports redact the owner UID, proxy details, rule targets and nested profiles")
     func privacyExport() throws {
         let remote = ProxyEndpoint(
             name: "Office proxy", proto: .httpConnect, host: "office.example", port: 8080,
@@ -190,8 +201,8 @@ struct ManagedTunnelTests {
             name: "Private profile", ssidTriggers: ["Office Wi-Fi"], appRules: [nestedApp], domainRules: [domain]
         )
         let config = RoutingConfig(
-            proxies: [hy2, vless, tunnel, remote], appRules: [app], domainRules: [domain], profiles: [profile],
-            activeProfileID: profile.id, bypassedLocalProxyTargets: [
+            ownerUID: 1234, proxies: [hy2, vless, tunnel, remote], appRules: [app], domainRules: [domain],
+            profiles: [profile], activeProfileID: profile.id, bypassedLocalProxyTargets: [
                 .executablePath(path: "/opt/custom-proxy", signingIdentifier: nil)
             ]
         )
@@ -206,6 +217,7 @@ struct ManagedTunnelTests {
             #expect(!json.contains(value))
         }
         let redacted = try ConfigCodec.decode(data)
+        #expect(redacted.ownerUID == 0)
         #expect(redacted.proxies.map(\.id) == config.proxies.map(\.id))
         #expect(redacted.proxies.allSatisfy { !$0.allowPlaintextRemoteAuth && !$0.hasEmbeddedManagedSecrets })
         #expect(redacted.appRules.first?.outlet == app.outlet)
@@ -215,6 +227,7 @@ struct ManagedTunnelTests {
         #expect(nested.appRules.first?.outlet == nestedApp.outlet)
 
         let migration = try ConfigCodec.decode(ConfigCodec.exportSanitizedJSON(config))
+        #expect(migration.ownerUID == config.ownerUID)
         #expect(migration.profiles[0].ssidTriggers.isEmpty)
         #expect(migration.profiles[0].appRules == [nestedApp])
         #expect(migration.profiles[0].domainRules == [domain])

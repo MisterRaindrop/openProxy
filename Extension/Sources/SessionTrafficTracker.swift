@@ -23,9 +23,7 @@ final class SessionTrafficTracker: Sendable {
         func isExceeded(_ id: ProxyID, now: Date = Date()) -> Bool {
             guard let policy = policies[id], policy.isEnabled else { return false }
             guard hasSyncedBaselines, let baseline = baselines[id] else { return true }
-            if baseline.isQuotaBypassed && (baseline.validUntil.map { now < $0 } ?? true) {
-                return false
-            }
+            if policy.isBypassValid(for: baseline, now: now) { return false }
 
             // The ledger may have read the counters well before this baseline arrived.
             let totals = sessionTotals[id]

@@ -278,6 +278,14 @@ public struct ProxyQuotaPolicy: Codable, Sendable, Equatable, Hashable {
     public func isExceeded(bytesUp: UInt64, bytesDown: UInt64) -> Bool {
         isEnabled && monthlyLimitBytes > 0 && countedBytes(bytesUp: bytesUp, bytesDown: bytesDown) >= monthlyLimitBytes
     }
+
+    /// A reset-day change can invalidate a bypass before its original expiry.
+    public func isBypassValid(for baseline: ProxyTrafficBaseline, now: Date, calendar: Calendar = .current) -> Bool {
+        guard baseline.isQuotaBypassed, let until = baseline.validUntil, now < until else { return false }
+        return baseline.periodKey == TrafficBillingPeriod.current(
+            resetDay: resetDayOfMonth, now: now, calendar: calendar
+        ).periodKey
+    }
 }
 
 public struct ProxyEndpoint: Codable, Sendable, Equatable, Identifiable, Hashable {
@@ -691,6 +699,9 @@ public struct RoutingConfig: Codable, Sendable, Equatable {
     public func redactedForExtension() -> RoutingConfig {
         var copy = self
         copy.proxies = proxies.map { $0.redactedForExtension() }
+        // The active rules are already on the configuration. Profile selection stays in the app.
+        copy.profiles = []
+        copy.activeProfileID = nil
         return copy
     }
 

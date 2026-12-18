@@ -5,7 +5,7 @@ SWIFT_STRICT_CONCURRENCY = complete
 ENABLE_HARDENED_RUNTIME = YES
 COMBINE_HIDPI_IMAGES = YES
 MARKETING_VERSION = 0.2.0
-CURRENT_PROJECT_VERSION = 5
+CURRENT_PROJECT_VERSION = 6
 
 // Default bundle identifier prefix (overridable via Config/LocalSigning.xcconfig)
 OPENPROXY_BUNDLE_ID_PREFIX = io.github.misterraindrop.openproxy

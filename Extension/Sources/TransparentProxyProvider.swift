@@ -477,7 +477,12 @@ private struct FlowRecord: Sendable {
                 let connected = try await FailoverConnector.connectTCP(
                     primary: primary, fallback: effectiveBackup, credentialsFor: { snapshot.credentials[$0] },
                     target: target, dialer: NWConnectionUpstreamDialer(),
-                    timeoutSeconds: effectiveBackup == nil ? remaining : remaining / 2
+                    timeoutSeconds: effectiveBackup == nil ? remaining : remaining / 2,
+                    shouldDialFallback: effectiveBackup.map { backupProxy in
+                        { @Sendable [traffic = session.traffic, backupID = backupProxy.id] in
+                            !traffic.isQuotaExceeded(proxyID: backupID)
+                        }
+                    }
                 )
                 upstream = connected.handshake.makeBufferedStream()
                 let actualProxyID = connected.proxyID

@@ -10,13 +10,15 @@ public struct ConnectedUpstream: Sendable {
 public enum FailoverConnector {
     /// Each endpoint gets one dial and handshake. Once a tunnel is returned, only the
     /// caller owns it, including any application bytes coalesced with the reply.
+    /// If `shouldDialFallback` rejects a retry, the primary failure is preserved.
     public static func connectTCP(
         primary: ProxyEndpoint,
         fallback: ProxyEndpoint?,
         credentialsFor: @Sendable (ProxyID) -> ProxyCredentials?,
         target: DialTarget,
         dialer: any UpstreamDialer,
-        timeoutSeconds: TimeInterval
+        timeoutSeconds: TimeInterval,
+        shouldDialFallback: (@Sendable () -> Bool)? = nil
     ) async throws -> ConnectedUpstream {
         guard timeoutSeconds > 0, timeoutSeconds.isFinite else { throw ProxyFailureReason.proxyHandshakeTimeout }
 
@@ -40,6 +42,7 @@ public enum FailoverConnector {
             guard let fallback, fallback.id != primary.id,
                   reason == .proxyUnreachable || reason == .proxyHandshakeTimeout || reason == .proxyProtocolError
             else { throw reason }
+            if let shouldDialFallback, !shouldDialFallback() { throw reason }
             return try await connect(fallback)
         }
     }

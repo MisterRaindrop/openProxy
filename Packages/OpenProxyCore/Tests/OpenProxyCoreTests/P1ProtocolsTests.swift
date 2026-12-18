@@ -225,7 +225,7 @@ struct P1ProtocolsTests {
         let auth = ProxyCredentials(proxyID: backup.id, username: "user", password: "pass")
         let connected = try await FailoverConnector.connectTCP(
             primary: primary, fallback: backup, credentialsFor: { $0 == auth.proxyID ? auth : nil },
-            target: target, dialer: dialer, timeoutSeconds: 1.5
+            target: target, dialer: dialer, timeoutSeconds: 1.5, shouldDialFallback: { true }
         )
         #expect(connected.usedFallback)
         #expect(connected.proxyID == backup.id && connected.proxyName == backup.name)
@@ -251,6 +251,32 @@ struct P1ProtocolsTests {
         #expect(result.usedFallback && result.proxyID == backup.id)
         #expect(await dialer.calls.count == 2)
         if let first { #expect(first.aborted) }
+    }
+
+    @Test("An ineligible backup is never dialed and preserves the primary failure")
+    func blockedFallback() async {
+        let dialer = P1Dialer(nil, P1Stream([httpOK]))
+        await #expect(throws: ProxyFailureReason.proxyUnreachable) {
+            try await FailoverConnector.connectTCP(
+                primary: primary, fallback: backup, credentialsFor: { _ in nil },
+                target: target, dialer: dialer, timeoutSeconds: 1, shouldDialFallback: { false }
+            )
+        }
+        #expect(await dialer.calls == [DialParameters(host: primary.host, port: primary.port, timeoutSeconds: 1)])
+    }
+
+    @Test("Fallback eligibility is checked after the primary handshake fails")
+    func fallbackEligibilityTiming() async {
+        let first = P1Stream([Data([4, 0])])
+        let dialer = P1Dialer(first, P1Stream([httpOK]))
+        await #expect(throws: ProxyFailureReason.proxyProtocolError) {
+            try await FailoverConnector.connectTCP(
+                primary: primary, fallback: backup, credentialsFor: { _ in nil },
+                target: target, dialer: dialer, timeoutSeconds: 1, shouldDialFallback: { !first.aborted }
+            )
+        }
+        #expect(first.aborted)
+        #expect(await dialer.calls.count == 1)
     }
 
     @Test("Both failed handshakes close their streams and propagate the backup error")

@@ -435,12 +435,22 @@ public struct SettingsView: View {
                         .controlSize(.small)
 
                         Button {
-                            presentExportConfigPanel()
+                            presentExportConfigPanel(privacyRedacted: false)
                         } label: {
-                            Label(L10n.t("导出脱敏 JSON…", "Export Sanitized JSON…"), systemImage: "square.and.arrow.up")
+                            Label(L10n.t("导出迁移备份…", "Export Backup…"), systemImage: "externaldrive.badge.plus")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help(L10n.t("用于本机或跨设备迁移：保留规则与代理地址，自动剔除所有密码与密钥", "For device migration: keeps rules and server addresses while stripping all secrets"))
+
+                        Button {
+                            presentExportConfigPanel(privacyRedacted: true)
+                        } label: {
+                            Label(L10n.t("导出公开脱敏 JSON…", "Export Redacted JSON…"), systemImage: "square.and.arrow.up")
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                        .help(L10n.t("适合公开分享或提交 Issue：同时移除密钥、远端地址、SNI、域名规则与应用路径", "Safe for public sharing or bug reports: removes secrets, server hosts, SNI, domain rules, and app paths"))
                     }
                 }
                 .padding(.horizontal, 14)
@@ -449,25 +459,35 @@ public struct SettingsView: View {
         }
     }
 
-    private func presentExportConfigPanel() {
+    private func presentExportConfigPanel(privacyRedacted: Bool) {
         let panel = NSSavePanel()
-        panel.title = L10n.t("导出脱敏配置文件", "Export Sanitized Configuration")
-        panel.message = L10n.t(
-            "导出文件包含代理地址、应用规则、域名规则与场景配置，已自动剔除所有认证密钥。",
-            "Includes proxy addresses, app rules, domain rules, and profiles. All credentials are automatically stripped."
-        )
-        panel.nameFieldStringValue = "openproxy-config.json"
+        panel.title = privacyRedacted
+            ? L10n.t("导出公开脱敏配置（适合分享/Issue）", "Export Privacy-Redacted Configuration")
+            : L10n.t("导出迁移备份（不含密钥）", "Export Migration Backup (Secrets Stripped)")
+        panel.message = privacyRedacted
+            ? L10n.t(
+                "已移除所有密钥、真实服务器地址、SNI、域名规则、Wi-Fi 场景与应用路径，可安全用于公开分享或提交 Issue。",
+                "Strips all secrets, server hosts, SNI, domain rules, Wi-Fi profiles, and app paths for safe public sharing."
+            )
+            : L10n.t(
+                "已自动剔除所有认证密钥，但仍保留代理地址、应用规则与域名规则，仅建议用于个人设备迁移，请勿直接公开分享。",
+                "Strips all secrets but retains proxy addresses, app rules, and domain rules. Use for personal migration only — do not share publicly."
+            )
+        panel.nameFieldStringValue = privacyRedacted ? "openproxy-redacted.json" : "openproxy-backup.json"
         panel.allowedContentTypes = [.json]
         panel.canCreateDirectories = true
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
         do {
-            let data = try viewModel.exportSanitizedConfigData()
+            let data = privacyRedacted
+                ? try viewModel.exportPrivacyRedactedConfigData()
+                : try viewModel.exportSanitizedConfigData()
             try data.write(to: url, options: .atomic)
-            viewModel.showToast(L10n.t(
-                "已导出脱敏配置至 \(url.lastPathComponent)",
-                "Exported sanitized config to \(url.lastPathComponent)"
-            ))
+            viewModel.showToast(
+                privacyRedacted
+                    ? L10n.t("已导出公开脱敏配置至 \(url.lastPathComponent)", "Exported privacy-redacted config to \(url.lastPathComponent)")
+                    : L10n.t("已导出迁移备份至 \(url.lastPathComponent)", "Exported migration backup to \(url.lastPathComponent)")
+            )
         } catch {
             viewModel.bannerErrorMessage = L10n.t(
                 "导出配置 JSON 失败：\(error.localizedDescription)",

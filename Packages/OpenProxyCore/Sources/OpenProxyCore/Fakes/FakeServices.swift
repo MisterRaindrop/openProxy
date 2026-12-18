@@ -193,17 +193,17 @@ public struct FakeProxyProber: ProxyProbing {
         return ProbeReport(
             executor: .appProcess,
             proxyName: endpoint.name,
-            tcpConnect: ProbeStageResult(name: "上游 TCP 可达", status: .passed, latencyMs: 18, detail: "\(endpoint.host):\(endpoint.port) 握手成功"),
-            tcpTunnel: ProbeStageResult(name: "代理 TCP 隧道", status: .passed, latencyMs: 136, detail: "经 \(endpoint.proto.rawValue) 建立目标连接成功"),
+            tcpConnect: ProbeStageResult(name: "TCP Connect", status: .passed, latencyMs: 18, detail: "Connected to \(endpoint.host):\(endpoint.port)"),
+            tcpTunnel: ProbeStageResult(name: "TCP Tunnel", status: .passed, latencyMs: 136, detail: "Established tunnel via \(endpoint.proto.rawValue)"),
             udpAssociate: ProbeStageResult(
-                name: "SOCKS5 UDP 控制握手",
-                status: endpoint.proto == .socks5 ? .skipped : .skipped,
+                name: "SOCKS5 UDP ASSOCIATE",
+                status: .skipped,
                 detail: "Use Tools/openproxy-probe to verify upstream SOCKS5 UDP independently"
             ),
             udpEcho: ProbeStageResult(
-                name: "UDP 双向回包",
+                name: "UDP Round-Trip",
                 status: .skipped,
-                detail: "由独立探测工具验证"
+                detail: "Verified via standalone openproxy-probe tool"
             )
         )
     }
@@ -249,8 +249,8 @@ public actor FakeConnectionObserver: ConnectionObserving {
                 destination: "apple.com:443",
                 destinationSource: "remoteHostname",
                 action: .systemDefault,
-                outletLabel: "系统默认路径",
-                reason: "未匹配规则 → 返回系统默认路径"
+                outletLabel: "System Default",
+                reason: "No rule matched → system default path"
             )
         ]
     }
@@ -279,12 +279,32 @@ public actor FakeConfigEditor: ConfigEditing {
         if let initialConfig {
             self.config = initialConfig
         } else {
+            let backupProxy = ProxyEndpoint(
+                name: "Backup HTTP",
+                proto: .httpConnect,
+                host: "127.0.0.1",
+                port: 8080,
+                isDefault: false
+            )
             let defaultProxy = ProxyEndpoint(
                 name: "Local SOCKS5",
                 proto: .socks5,
                 host: "127.0.0.1",
-                port: 1080,
-                isDefault: true
+                port: 7890,
+                isDefault: true,
+                fallbackProxyID: backupProxy.id
+            )
+            let safariRule = AppRule(
+                displayName: "Safari",
+                target: .bundlePrefix(
+                    bundlePath: "/Applications/Safari.app",
+                    bundleIdentifier: "com.apple.Safari",
+                    signingIdentifier: "com.apple.Safari"
+                ),
+                outlet: .proxy(defaultProxy.id),
+                protocolPolicy: .blockUDP443,
+                isEnabled: true,
+                isCustomPath: false
             )
             let exampleRule = AppRule(
                 displayName: "ExampleApp",
@@ -294,16 +314,37 @@ public actor FakeConfigEditor: ConfigEditing {
                     signingIdentifier: "com.example.app"
                 ),
                 outlet: .proxy(defaultProxy.id),
+                protocolPolicy: .tcpAndUDP,
+                isEnabled: true,
+                isCustomPath: true
+            )
+            let cliRule = AppRule(
+                displayName: "curl",
+                target: .executablePath(
+                    path: "/usr/bin/curl",
+                    signingIdentifier: "com.apple.curl"
+                ),
+                outlet: .proxy(backupProxy.id),
                 protocolPolicy: .tcpOnly,
                 isEnabled: true,
                 isCustomPath: true
+            )
+            let domainRule = DomainRule(
+                name: "Example API",
+                appRuleID: safariRule.id,
+                hostPatterns: ["*.example.com", "api.example.org"],
+                ports: [443],
+                transport: .tcp,
+                outlet: .proxy(defaultProxy.id),
+                isEnabled: true
             )
             self.config = RoutingConfig(
                 revision: 1,
                 ownerUID: getuid(),
                 isMasterEnabled: true,
-                proxies: [defaultProxy],
-                appRules: [exampleRule]
+                proxies: [defaultProxy, backupProxy],
+                appRules: [safariRule, exampleRule, cliRule],
+                domainRules: [domainRule]
             )
         }
     }

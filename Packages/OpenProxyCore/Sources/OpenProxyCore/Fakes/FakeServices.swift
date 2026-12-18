@@ -272,7 +272,90 @@ public actor FakeConnectionObserver: ConnectionObserving {
     }
 }
 
+public actor FakeTrafficObserver: TrafficObserving {
+    private var snapshot: TrafficUsageSnapshot
+    public private(set) var baselines: [ProxyTrafficBaseline] = []
+
+    public init(initialSnapshot: TrafficUsageSnapshot? = nil) {
+        self.snapshot = initialSnapshot ?? Self.previewSnapshot()
+    }
+
+    public func setSnapshot(_ snapshot: TrafficUsageSnapshot) {
+        self.snapshot = snapshot
+    }
+
+    public func fetchTrafficUsage() async throws -> TrafficUsageSnapshot {
+        snapshot
+    }
+
+    public func syncTrafficBaselines(_ baselines: [ProxyTrafficBaseline]) async throws {
+        self.baselines = baselines
+    }
+
+    private static func previewSnapshot() -> TrafficUsageSnapshot {
+        let safari = AppTrafficRecord(
+            id: "com.apple.Safari",
+            displayName: "Safari",
+            bundlePath: "/Applications/Safari.app",
+            bytesUp: 86_400_000,
+            bytesDown: 1_824_000_000,
+            flowCount: 1_205
+        )
+        let example = AppTrafficRecord(
+            id: "com.example.app",
+            displayName: "ExampleApp",
+            bundlePath: "~/Applications/ExampleApp.app",
+            bytesUp: 24_120_000,
+            bytesDown: 192_400_000,
+            flowCount: 318
+        )
+        let curl = AppTrafficRecord(
+            id: "/usr/bin/curl",
+            displayName: "curl",
+            processPath: "/usr/bin/curl",
+            bytesUp: 12_840,
+            bytesDown: 42_300_000,
+            flowCount: 7
+        )
+        return TrafficUsageSnapshot(sessionID: UUID(), proxies: [
+            ProxySessionTraffic(
+                proxyID: FakeConfigEditor.defaultProxyID,
+                bytesUp: safari.bytesUp + example.bytesUp,
+                bytesDown: safari.bytesDown + example.bytesDown,
+                flowCount: safari.flowCount + example.flowCount,
+                apps: [safari, example]
+            ),
+            ProxySessionTraffic(
+                proxyID: FakeConfigEditor.backupProxyID,
+                bytesUp: curl.bytesUp,
+                bytesDown: curl.bytesDown,
+                flowCount: curl.flowCount,
+                apps: [curl]
+            )
+        ])
+    }
+}
+
+public actor FakeTrafficLedgerStore: TrafficLedgerStoring {
+    private var ledger: TrafficLedger
+
+    public init(initialLedger: TrafficLedger = TrafficLedger()) {
+        self.ledger = initialLedger
+    }
+
+    public func loadLedger() async throws -> TrafficLedger {
+        ledger
+    }
+
+    public func saveLedger(_ ledger: TrafficLedger) async throws {
+        self.ledger = ledger
+    }
+}
+
 public actor FakeConfigEditor: ConfigEditing {
+    // Keep the preview rules and traffic snapshots keyed to the same proxies.
+    fileprivate static let defaultProxyID = UUID()
+    fileprivate static let backupProxyID = UUID()
     private var config: RoutingConfig
 
     public init(initialConfig: RoutingConfig? = nil) {
@@ -280,6 +363,7 @@ public actor FakeConfigEditor: ConfigEditing {
             self.config = initialConfig
         } else {
             let backupProxy = ProxyEndpoint(
+                id: Self.backupProxyID,
                 name: "Backup HTTP",
                 proto: .httpConnect,
                 host: "127.0.0.1",
@@ -287,6 +371,7 @@ public actor FakeConfigEditor: ConfigEditing {
                 isDefault: false
             )
             let defaultProxy = ProxyEndpoint(
+                id: Self.defaultProxyID,
                 name: "Local SOCKS5",
                 proto: .socks5,
                 host: "127.0.0.1",
@@ -374,5 +459,163 @@ public final class FakeLaunchAtLoginController: LaunchAtLoginControlling, @unche
 
     public func setEnabled(_ enabled: Bool) throws {
         state.withLock { $0 = enabled }
+    }
+}
+
+public actor FakeSSHTunnelManager: SSHTunnelManaging {
+    private var states: [ProxyID: SSHTunnelState] = [:]
+    private var continuations: [UUID: AsyncStream<[ProxyID: SSHTunnelState]>.Continuation] = [:]
+
+    public init() {}
+
+    public func currentStates() -> [ProxyID: SSHTunnelState] {
+        states
+    }
+
+    public func stateStream() -> AsyncStream<[ProxyID: SSHTunnelState]> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            continuation.yield(states)
+            continuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(id) }
+            }
+        }
+    }
+
+    private func removeContinuation(_ id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+
+    private func publish() {
+        for c in continuations.values {
+            c.yield(states)
+        }
+    }
+
+    public func reconcile(activeProxies: [ProxyEndpoint]) async {
+        let desiredIDs = Set(activeProxies.filter(\.isSSHTunnel).map(\.id))
+        for id in Array(states.keys) where !desiredIDs.contains(id) {
+            states.removeValue(forKey: id)
+        }
+        for proxy in activeProxies where proxy.isSSHTunnel {
+            states[proxy.id] = .connected(pid: 9999, localPort: proxy.port)
+        }
+        publish()
+    }
+
+    public func ensureConnected(_ proxy: ProxyEndpoint) async -> SSHTunnelState {
+        guard proxy.isSSHTunnel else { return .stopped }
+        let state = SSHTunnelState.connected(pid: 9999, localPort: proxy.port)
+        states[proxy.id] = state
+        publish()
+        return state
+    }
+
+    public func restart(_ proxy: ProxyEndpoint) async {
+        guard proxy.isSSHTunnel else { return }
+        states[proxy.id] = .connecting
+        publish()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        states[proxy.id] = .connected(pid: 9999, localPort: proxy.port)
+        publish()
+    }
+
+    public func stop(proxyID: ProxyID) async {
+        states[proxyID] = .stopped
+        publish()
+    }
+
+    public func stopAll() async {
+        states.removeAll()
+        publish()
+    }
+
+    public nonisolated func terminateAllSynchronously() {}
+}
+
+public actor FakeSingBoxTunnelManager: SingBoxTunnelManaging {
+    private struct Storage {
+        var states: [ProxyID: SSHTunnelState] = [:]
+        var continuations: [UUID: AsyncStream<[ProxyID: SSHTunnelState]>.Continuation] = [:]
+    }
+
+    // Synchronous termination must clear the same state observed by stream subscribers.
+    private nonisolated let storage = Mutex(Storage())
+
+    public init() {}
+
+    public func state(for proxyID: ProxyID) -> SSHTunnelState {
+        storage.withLock { $0.states[proxyID] ?? .stopped }
+    }
+
+    public func allStates() -> [ProxyID: SSHTunnelState] {
+        storage.withLock { $0.states }
+    }
+
+    public func stateStream() -> AsyncStream<[ProxyID: SSHTunnelState]> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            storage.withLock {
+                $0.continuations[id] = continuation
+                continuation.yield($0.states)
+            }
+            continuation.onTermination = { [weak self] _ in
+                self?.storage.withLock { $0.continuations[id] = nil }
+            }
+        }
+    }
+
+    private nonisolated func updateStates(_ update: (inout [ProxyID: SSHTunnelState]) -> Void) {
+        storage.withLock { value in
+            update(&value.states)
+            for continuation in value.continuations.values {
+                continuation.yield(value.states)
+            }
+        }
+    }
+
+    public func reconcile(activeProxies: [ProxyEndpoint]) async {
+        updateStates { states in
+            states.removeAll()
+            for proxy in activeProxies where proxy.isSingBoxTunnel {
+                states[proxy.id] = .connected(pid: 9999, localPort: proxy.port)
+            }
+        }
+    }
+
+    public func ensureConnected(_ proxy: ProxyEndpoint) async -> SSHTunnelState {
+        guard proxy.isSingBoxTunnel else { return .stopped }
+        let connected = SSHTunnelState.connected(pid: 9999, localPort: proxy.port)
+        updateStates { $0[proxy.id] = connected }
+        return connected
+    }
+
+    public func restart(_ proxy: ProxyEndpoint) async -> SSHTunnelState {
+        guard proxy.isSingBoxTunnel else { return .stopped }
+        updateStates { $0[proxy.id] = .connecting }
+        try? await Task.sleep(for: .milliseconds(120))
+        updateStates { states in
+            if states[proxy.id] == .connecting {
+                states[proxy.id] = .connected(pid: 9999, localPort: proxy.port)
+            }
+        }
+        return state(for: proxy.id)
+    }
+
+    public func stop(proxyID: ProxyID) async {
+        updateStates { $0[proxyID] = .stopped }
+    }
+
+    public func stopAll() async {
+        terminateAllSynchronously()
+    }
+
+    public nonisolated func terminateAllSynchronously() {
+        updateStates { $0.removeAll() }
+    }
+
+    public func resolvedBinaryPath() async -> String? {
+        "/opt/homebrew/bin/sing-box"
     }
 }

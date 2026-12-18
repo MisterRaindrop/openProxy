@@ -8,6 +8,10 @@ public struct LiveBackendServices: Sendable {
     public let connections: any ConnectionObserving
     public let prober: any ProxyProbing
     public let launchAtLogin: any LaunchAtLoginControlling
+    public let sshTunnels: any SSHTunnelManaging
+    public let singBoxTunnels: any SingBoxTunnelManaging
+    public let trafficObserver: any TrafficObserving
+    public let trafficLedger: any TrafficLedgerStoring
 
     public init(
         tunnel: any TunnelControlling, credentials: any CredentialStoring,
@@ -16,14 +20,18 @@ public struct LiveBackendServices: Sendable {
     ) {
         self.init(
             tunnel: tunnel, credentials: credentials, config: config, connections: connections,
-            prober: prober, launchAtLogin: LaunchAtLoginManager()
+            prober: prober, launchAtLogin: LaunchAtLoginManager(), sshTunnels: SSHTunnelManager()
         )
     }
 
     public init(
         tunnel: any TunnelControlling, credentials: any CredentialStoring,
         config: any ConfigEditing, connections: any ConnectionObserving,
-        prober: any ProxyProbing, launchAtLogin: any LaunchAtLoginControlling
+        prober: any ProxyProbing, launchAtLogin: any LaunchAtLoginControlling,
+        sshTunnels: any SSHTunnelManaging = SSHTunnelManager(),
+        singBoxTunnels: any SingBoxTunnelManaging = SingBoxTunnelManager(),
+        trafficObserver: (any TrafficObserving)? = nil,
+        trafficLedger: any TrafficLedgerStoring = TrafficLedgerStore()
     ) {
         self.tunnel = tunnel
         self.credentials = credentials
@@ -31,6 +39,10 @@ public struct LiveBackendServices: Sendable {
         self.connections = connections
         self.prober = prober
         self.launchAtLogin = launchAtLogin
+        self.sshTunnels = sshTunnels
+        self.singBoxTunnels = singBoxTunnels
+        self.trafficObserver = trafficObserver ?? LiveTrafficObserver(tunnel: tunnel as? any TrafficObserving)
+        self.trafficLedger = trafficLedger
     }
 }
 
@@ -39,11 +51,17 @@ public enum LiveServiceFactory {
         let credentials = KeychainCredentialStore()
         let config = ConfigStore()
         let tunnel = TunnelController(credentials: credentials, configStore: config)
+        let sshTunnels = SSHTunnelManager()
+        let singBoxTunnels = SingBoxTunnelManager()
         return LiveBackendServices(
             tunnel: tunnel, credentials: credentials, config: config,
             connections: LiveConnectionObserver(tunnel: tunnel),
             prober: LiveProxyProber(tunnel: tunnel),
-            launchAtLogin: LaunchAtLoginManager()
+            launchAtLogin: LaunchAtLoginManager(),
+            sshTunnels: sshTunnels,
+            singBoxTunnels: singBoxTunnels,
+            trafficObserver: LiveTrafficObserver(tunnel: tunnel),
+            trafficLedger: TrafficLedgerStore()
         )
     }
 }
@@ -57,6 +75,21 @@ struct LiveConnectionObserver: ConnectionObserving {
 
     func clearHistory() async throws {
         try await tunnel.clearHistory()
+    }
+}
+
+struct LiveTrafficObserver: TrafficObserving {
+    // Older service initializers can supply a tunnel without traffic support.
+    let tunnel: (any TrafficObserving)?
+
+    func fetchTrafficUsage() async throws -> TrafficUsageSnapshot {
+        guard let tunnel else { throw CocoaError(.featureUnsupported) }
+        return try await tunnel.fetchTrafficUsage()
+    }
+
+    func syncTrafficBaselines(_ baselines: [ProxyTrafficBaseline]) async throws {
+        guard let tunnel else { throw CocoaError(.featureUnsupported) }
+        try await tunnel.syncTrafficBaselines(baselines)
     }
 }
 

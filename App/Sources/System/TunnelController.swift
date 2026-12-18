@@ -2,7 +2,7 @@ import Foundation
 import NetworkExtension
 import OpenProxyCore
 
-actor TunnelController: TunnelControlling, ConnectionObserving {
+actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving {
     private enum Phase {
         case stopped, preparing, connecting, connected, stopping
     }
@@ -126,7 +126,14 @@ actor TunnelController: TunnelControlling, ConnectionObserving {
     }
 
     private func requestExtension(_ operation: SystemExtensionManager.Operation, run id: UUID) async throws {
-        try await SystemExtensionManager.perform(operation, identifier: identifier) { [weak self] state in
+        let expectedBuild = operation == .inspect
+            ? (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
+            : nil
+        try await SystemExtensionManager.perform(
+            operation,
+            identifier: identifier,
+            expectedBuildVersion: expectedBuild
+        ) { [weak self] state in
             await self?.extensionChanged(state, run: id)
         }
         try checkRun(id)
@@ -520,6 +527,18 @@ actor TunnelController: TunnelControlling, ConnectionObserving {
 
     func clearHistory() async throws {
         guard case .ack = try await send(.clearHistory) else { throw BridgeError.unexpectedReply }
+    }
+
+    func fetchTrafficUsage() async throws -> TrafficUsageSnapshot {
+        guard case .trafficUsage(let snapshot) = try await send(.fetchTrafficUsage),
+              snapshot.sessionID == sessionID else { throw BridgeError.unexpectedReply }
+        return snapshot
+    }
+
+    func syncTrafficBaselines(_ baselines: [ProxyTrafficBaseline]) async throws {
+        guard case .ack = try await send(.syncTrafficBaselines(baselines)) else {
+            throw BridgeError.unexpectedReply
+        }
     }
 
     /// Only absence of a running extension permits a probe in the app process.

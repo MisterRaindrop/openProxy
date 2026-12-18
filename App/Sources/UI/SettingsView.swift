@@ -6,6 +6,7 @@ import UniformTypeIdentifiers
 public struct SettingsView: View {
     @Bindable public var viewModel: AppViewModel
     @State private var isConfirmingUninstall = false
+    @State private var isConfirmingClearLedger = false
 
     public init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -18,6 +19,7 @@ public struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
+                    trafficDisplayAndQuotaCard
                     generalAndBackupCard
                     extensionManagementCard
                     bypassProtectionCard
@@ -25,6 +27,17 @@ public struct SettingsView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 16)
             }
+        }
+        .alert(L10n.t("确认清空全部本地流量统计？", "Clear All Local Traffic Statistics?"), isPresented: $isConfirmingClearLedger) {
+            Button(L10n.t("取消", "Cancel"), role: .cancel) {}
+            Button(L10n.t("确认清空", "Clear All"), role: .destructive) {
+                Task { await viewModel.clearAllTrafficLedger() }
+            }
+        } message: {
+            Text(L10n.t(
+                "将清空本地账本（traffic-ledger.json）中所有代理与应用的月度流量统计，并解除当期流量熔断状态。",
+                "Clears all monthly per-proxy and per-app traffic statistics in traffic-ledger.json and lifts any active quota blocks."
+            ))
         }
         .alert(L10n.t("确认卸载系统透明代理扩展？", "Uninstall Transparent Proxy Extension?"), isPresented: $isConfirmingUninstall) {
             Button(L10n.t("取消", "Cancel"), role: .cancel) {}
@@ -54,6 +67,161 @@ public struct SettingsView: View {
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
+    }
+
+    // MARK: - Card 0: Traffic Accounting & Proxy Card Display Preferences
+
+    private var trafficDisplayAndQuotaCard: some View {
+        SectionCard(
+            title: L10n.t("流量统计与代理卡片显示", "Traffic Accounting & Card Display"),
+            subtitle: L10n.t(
+                "自定义代理卡片与分应用明细的展示方式，修改后即时生效",
+                "Customize how monthly traffic and per-app breakdowns appear in Proxies"
+            )
+        ) {
+            VStack(spacing: 0) {
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t("代理卡片流量显示方式", "Proxy Card Traffic Display"))
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text(L10n.t(
+                            "可选择同时显示总流量与上下行分项、精简显示仅总流量，或仅显示 ↑ 上行 / ↓ 下行分项",
+                            "Show both total and up/down breakdown, total only, or up/down split only"
+                        ))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Picker(
+                        "",
+                        selection: Binding<TrafficDisplayMode>(
+                            get: { viewModel.trafficDisplayMode },
+                            set: { mode in
+                                viewModel.trafficDisplayMode = mode
+                                viewModel.showToast(L10n.t(
+                                    "流量显示方式已切换为「\(mode.displayName)」",
+                                    "Traffic display mode set to \(mode.displayName)"
+                                ))
+                            }
+                        )
+                    ) {
+                        ForEach(TrafficDisplayMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 280)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+
+                Divider().padding(.leading, 14)
+
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t("新建限额时的默认统计口径", "Default Quota Accounting Mode"))
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text(L10n.t(
+                            "单代理可在编辑页独立切换；GCP 出站计费场景可选「仅下行」，保守控流可选「总流量」",
+                            "Overridable per proxy; choose Download Only for GCP egress billing or Total for conservative caps"
+                        ))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Picker(
+                        "",
+                        selection: Binding<TrafficQuotaDirection>(
+                            get: { viewModel.defaultQuotaDirection },
+                            set: { direction in
+                                viewModel.defaultQuotaDirection = direction
+                                viewModel.showToast(L10n.t(
+                                    "默认限额口径已设为「\(direction.displayName)」",
+                                    "Default quota mode set to \(direction.displayName)"
+                                ))
+                            }
+                        )
+                    ) {
+                        Text(L10n.t("总流量（上行+下行）", "Total (Up+Down)")).tag(TrafficQuotaDirection.total)
+                        Text(L10n.t("仅下行（GCP）", "Download Only")).tag(TrafficQuotaDirection.downloadOnly)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 260)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+
+                Divider().padding(.leading, 14)
+
+                bypassToggleRow(
+                    title: L10n.t("在代理卡片显示「分应用流量明细」", "Show Per-App Breakdown in Proxy Cards"),
+                    description: L10n.t(
+                        "开启后可在代理卡片展开查看各应用的上行、下行与流量占比（自动合并 .app Helper 子进程）",
+                        "Allow expanding per-app traffic rankings inside each proxy card (merges .app Helper subprocesses)"
+                    ),
+                    isOn: Binding(
+                        get: { viewModel.showAppBreakdownInProxyCards },
+                        set: { viewModel.showAppBreakdownInProxyCards = $0 }
+                    )
+                )
+
+                Divider().padding(.leading, 14)
+
+                bypassToggleRow(
+                    title: L10n.t("80% / 95% 流量预警与超额熔断提醒", "80% / 95% Warnings & Quota Block Alerts"),
+                    description: L10n.t(
+                        "每个账单周期触及 80%、95% 和 100% 熔断时各提示一次，并在菜单栏弹窗高亮展示",
+                        "Alert once per billing period at 80%, 95%, and 100% quota block with menu bar highlights"
+                    ),
+                    isOn: Binding(
+                        get: { viewModel.enableQuotaWarnings },
+                        set: { viewModel.enableQuotaWarnings = $0 }
+                    )
+                )
+
+                Divider().padding(.leading, 14)
+
+                HStack(spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t("本地月度流量账本（traffic-ledger.json）", "Local Monthly Traffic Ledger"))
+                            .font(.system(size: 12.5, weight: .medium))
+                        Text(L10n.t(
+                            "仅保存最近 12 个周期的聚合字节统计，绝不记录任何访问域名、URL 或连接历史",
+                            "Stores only aggregated byte counts for the last 12 billing periods — never domains, URLs, or history"
+                        ))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    HStack(spacing: 8) {
+                        Button(L10n.t("前往代理页", "Open Proxies")) {
+                            viewModel.selectedSection = .proxies
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button(L10n.t("清空全部统计", "Clear Statistics"), role: .destructive) {
+                            isConfirmingClearLedger = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 12)
+            }
+        }
     }
 
     // MARK: - Card 1: System Extension 9-State Management & Emergency Stop

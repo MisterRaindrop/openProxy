@@ -9,15 +9,22 @@ final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, 
     }
 
     private let operation: Operation
+    private let expectedBuildVersion: String?
     private let updates: AsyncThrowingStream<TunnelState, Error>.Continuation
 
-    private init(_ operation: Operation, updates: AsyncThrowingStream<TunnelState, Error>.Continuation) {
+    private init(
+        _ operation: Operation,
+        expectedBuildVersion: String? = nil,
+        updates: AsyncThrowingStream<TunnelState, Error>.Continuation
+    ) {
         self.operation = operation
+        self.expectedBuildVersion = expectedBuildVersion
         self.updates = updates
     }
 
     static func perform(
         _ operation: Operation, identifier: String,
+        expectedBuildVersion: String? = nil,
         onState: @Sendable (TunnelState) async -> Void
     ) async throws {
         let request: OSSystemExtensionRequest
@@ -31,7 +38,7 @@ final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, 
         }
 
         let (stream, updates) = AsyncThrowingStream<TunnelState, Error>.makeStream()
-        let delegate = SystemExtensionManager(operation, updates: updates)
+        let delegate = SystemExtensionManager(operation, expectedBuildVersion: expectedBuildVersion, updates: updates)
         request.delegate = delegate
         // OSSystemExtensionRequest.delegate is weak, including during the approval prompt.
         defer { withExtendedLifetime((request, delegate)) {} }
@@ -58,7 +65,18 @@ final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, 
     func request(_ request: OSSystemExtensionRequest, foundProperties properties: [OSSystemExtensionProperties]) {
         if properties.contains(where: \.isAwaitingUserApproval) {
             updates.yield(.needsExtensionApproval)
-        } else if properties.contains(where: { $0.isEnabled && !$0.isUninstalling }) {
+        } else if let active = properties.first(where: { $0.isEnabled && !$0.isUninstalling }) {
+            if let expected = expectedBuildVersion, !expected.isEmpty, active.bundleVersion != expected {
+                // Trigger seamless in-place replacement when the app bundles a newer extension build.
+                let upgrade = OSSystemExtensionRequest.activationRequest(
+                    forExtensionWithIdentifier: request.identifier,
+                    queue: .main
+                )
+                upgrade.delegate = self
+                updates.yield(.activating)
+                OSSystemExtensionManager.shared.submitRequest(upgrade)
+                return
+            }
             updates.yield(.stopped)
         } else if properties.contains(where: \.isUninstalling) {
             updates.yield(.needsRestart)
@@ -71,7 +89,7 @@ final class SystemExtensionManager: NSObject, OSSystemExtensionRequestDelegate, 
     func request(_ request: OSSystemExtensionRequest, didFinishWithResult result: OSSystemExtensionRequest.Result) {
         switch result {
         case .completed:
-            updates.yield(operation == .activate ? .stopped : .notInstalled)
+            updates.yield(operation == .deactivate ? .notInstalled : .stopped)
         case .willCompleteAfterReboot:
             updates.yield(.needsRestart)
         @unknown default:

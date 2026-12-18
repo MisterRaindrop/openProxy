@@ -261,6 +261,11 @@ public extension ProxyFailureReason {
                 "已按 QUIC → TCP 策略阻断 UDP 443，促使客户端回落 TCP",
                 "Blocked UDP 443 under QUIC → TCP policy so the client falls back to TCP."
             )
+        case .proxyQuotaExceeded:
+            return L10n.t(
+                "代理已达到本月流量上限，已自动熔断（未切换备用代理或直连）",
+                "Proxy reached its monthly traffic quota and was automatically blocked (no failover or direct fallback)."
+            )
         }
     }
 }
@@ -448,6 +453,76 @@ public extension ConnectionAction {
             return L10n.t("已拦截", "Blocked")
         case .failed:
             return L10n.t("失败", "Failed")
+        }
+    }
+}
+
+public extension TrafficDisplayMode {
+    @MainActor
+    var displayName: String {
+        switch self {
+        case .both:
+            return L10n.t("总流量 + 上下行", "Total + Up/Down")
+        case .totalOnly:
+            return L10n.t("仅总流量", "Total Only")
+        case .splitOnly:
+            return L10n.t("仅上下行", "Up/Down Only")
+        }
+    }
+
+    @MainActor
+    var shortLabel: String {
+        switch self {
+        case .both:
+            return L10n.t("总流量+上下行", "Total + Split")
+        case .totalOnly:
+            return L10n.t("仅总流量", "Total")
+        case .splitOnly:
+            return L10n.t("仅上下行", "Up/Down")
+        }
+    }
+}
+
+public extension TrafficQuotaDirection {
+    @MainActor
+    var displayName: String {
+        switch self {
+        case .total:
+            return L10n.t("总流量（上行+下行）", "Total (Up + Down)")
+        case .downloadOnly:
+            return L10n.t("仅下行（适合 GCP 出站）", "Download Only (GCP)")
+        }
+    }
+
+    @MainActor
+    var shortBadgeLabel: String {
+        switch self {
+        case .total:
+            return L10n.t("总流量口径", "Total Quota")
+        case .downloadOnly:
+            return L10n.t("仅下行口径（GCP）", "Download Quota")
+        }
+    }
+}
+
+public extension QuotaExceededAction {
+    @MainActor
+    var displayName: String {
+        switch self {
+        case .blockProxy:
+            return L10n.t("仅熔断该代理（不切换备用代理）", "Block Proxy Only (No Failover)")
+        case .blockAndStopSSH:
+            return L10n.t("熔断该代理并断开托管隧道（SSH / Hy2 / VLESS）", "Block Proxy & Stop Managed Tunnel")
+        }
+    }
+
+    @MainActor
+    var shortSummary: String {
+        switch self {
+        case .blockProxy:
+            return L10n.t("仅熔断代理（不切备用）", "Block proxy only (no failover)")
+        case .blockAndStopSSH:
+            return L10n.t("熔断并断开托管隧道（不切备用）", "Block & stop tunnel (no failover)")
         }
     }
 }

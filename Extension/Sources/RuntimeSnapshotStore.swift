@@ -8,16 +8,30 @@ import Synchronization
 final class RuntimeSnapshotStore: Sendable {
     struct Session: Sendable {
         let id = UUID()
-        let registry = FlowRegistry()
+        let traffic = SessionTrafficTracker()
+        let registry: FlowRegistry
         let log = ConnectionLogBuffer()
         let signingIDs: Set<String>
         let bundlePrefixes: [String]
+
+        init(signingIDs: Set<String>, bundlePrefixes: [String]) {
+            self.signingIDs = signingIDs
+            self.bundlePrefixes = bundlePrefixes
+            registry = FlowRegistry(traffic: traffic)
+        }
+
+        func abortExceededFlows(_ proxies: Set<ProxyID>) {
+            for id in proxies {
+                registry.abortFlows(forProxy: id, reason: .proxyQuotaExceeded)
+            }
+        }
     }
 
     final class Snapshot: Sendable {
         let session: Session
         private let compiled: Mutex<CompiledRoutingSnapshot>
         var routing: CompiledRoutingSnapshot { compiled.withLock { $0 } }
+        private let upstreamHosts: Set<String>
         fileprivate let proxyNames: Set<String>
         fileprivate let resolved: Mutex<[String: Set<String>]>
         let needsUDP: Bool
@@ -62,7 +76,11 @@ final class RuntimeSnapshotStore: Sendable {
             needsUDP = config.hasAnyEnabledUDPRule
             // Carry DNS answers only for retained hosts. A credential refresh
             // or adding another proxy must not briefly remove loop protection.
-            let hosts = Set(config.proxies.map { $0.host.trimmingCharacters(in: .whitespacesAndNewlines) })
+            let hosts = Set(config.proxies.flatMap { proxy in
+                [proxy.host, proxy.sshTunnel?.remoteHost, proxy.hysteria2?.serverHost, proxy.vlessReality?.serverHost]
+                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            })
+            upstreamHosts = hosts
             let names = hosts.filter {
                 !$0.isEmpty && !$0.utf8.contains(0) &&
                     DestinationClassifier.classify(remoteIP: $0, remoteHostname: nil, port: 0, transport: .tcp).remoteIP == nil
@@ -118,7 +136,7 @@ final class RuntimeSnapshotStore: Sendable {
             let updated = CompiledRoutingSnapshot(
                 config: old.config, selfSigningIdentifiers: session.signingIDs,
                 selfBundlePrefixes: session.bundlePrefixes,
-                dynamicUpstreamIPs: Set(endpoints.values.map(\.host)).union(answers.values.joined())
+                dynamicUpstreamIPs: upstreamHosts.union(answers.values.joined())
             )
             compiled.withLock { $0 = updated }
         }
@@ -148,10 +166,12 @@ final class RuntimeSnapshotStore: Sendable {
     ) throws -> UUID {
         let session = Session(signingIDs: signingIDs, bundlePrefixes: bundlePrefixes)
         let initial = try Snapshot(session: session, config: config, updates: credentials, epoch: epoch)
+        let newlyExceeded = session.traffic.updatePolicies(from: config.proxies)
         try current.withLock { value in
             guard value == nil else { throw POSIXError(.EALREADY) }
             value = initial
         }
+        session.abortExceededFlows(newlyExceeded)
         refreshAddresses(for: initial)
         return session.id
     }
@@ -252,12 +272,16 @@ final class RuntimeSnapshotStore: Sendable {
             do { try await install(next.needsUDP) }
             catch { return result(previous, "Failed to update network rules") }
         }
-        let committed = current.withLock { value in
-            guard value === previous else { return false }
+        // Publish the new routing only once its quotas are in force. A rejected
+        // or superseded revision must never change the live session's policies.
+        let newlyExceeded = current.withLock { value -> Set<ProxyID>? in
+            guard value === previous else { return nil }
+            let exceeded = next.session.traffic.updatePolicies(from: config.proxies)
             value = next
-            return true
+            return exceeded
         }
-        guard committed else { return .error("Session changed") }
+        guard let newlyExceeded else { return .error("Session changed") }
+        next.session.abortExceededFlows(newlyExceeded)
         refreshAddresses(for: next)
         return result(next)
     }

@@ -15,11 +15,14 @@ final class FlowRegistry: Sendable {
         var info: ActiveFlowInfo
         let cancel: @Sendable (ProxyFailureReason) -> Void
         var watchdog: Task<Void, Never>?
-        var expired = false
-        var stats: RelayStats?
+        var cancellationReason: ProxyFailureReason?
+        var proxyID: ProxyID?
+        var appAttribution: AppTrafficAttribution?
+        var lastRecordedStats = RelayStats(bytesUp: 0, bytesDown: 0)
 
         var snapshot: ActiveFlowInfo {
-            guard let stats else { return info }
+            let stats = lastRecordedStats
+            guard stats.bytesUp != 0 || stats.bytesDown != 0 else { return info }
             return ActiveFlowInfo(
                 id: info.id, startedAt: info.startedAt, appName: info.appName,
                 processPath: info.processPath, transport: info.transport,
@@ -54,11 +57,13 @@ final class FlowRegistry: Sendable {
     }
 
     let budget: ResourceBudget
+    private let traffic: SessionTrafficTracker
     private let state = Mutex(State())
     private let drain = DispatchGroup()
 
-    init(budget: ResourceBudget = ResourceBudget()) {
+    init(budget: ResourceBudget = ResourceBudget(), traffic: SessionTrafficTracker = SessionTrafficTracker()) {
         self.budget = budget
+        self.traffic = traffic
     }
 
     var activeFlows: [ActiveFlowInfo] {
@@ -116,8 +121,9 @@ final class FlowRegistry: Sendable {
 
     private func expire(_ id: UUID) {
         let cancel = state.withLock { state -> (@Sendable (ProxyFailureReason) -> Void)? in
-            guard !state.stopping, state.flows[id]?.watchdog != nil else { return nil }
-            state.flows[id]?.expired = true
+            guard !state.stopping, state.flows[id]?.watchdog != nil,
+                  state.flows[id]?.cancellationReason == nil else { return nil }
+            state.flows[id]?.cancellationReason = .proxyHandshakeTimeout
             return state.flows[id]?.cancel
         }
         cancel?(.proxyHandshakeTimeout)
@@ -125,7 +131,7 @@ final class FlowRegistry: Sendable {
 
     func cancellationReason(_ id: UUID) -> ProxyFailureReason? {
         state.withLock { state in
-            if state.flows[id]?.expired == true { return .proxyHandshakeTimeout }
+            if let reason = state.flows[id]?.cancellationReason { return reason }
             return state.stopping ? .providerStopping : nil
         }
     }
@@ -135,7 +141,7 @@ final class FlowRegistry: Sendable {
             guard !state.stopping, let timer = state.flows[id]?.watchdog else {
                 throw ProxyFailureReason.providerStopping
             }
-            if state.flows[id]?.expired == true { throw ProxyFailureReason.proxyHandshakeTimeout }
+            if let reason = state.flows[id]?.cancellationReason { throw reason }
             // SNI routing and failover can change the destination label and outlet.
             if let resolvedInfo, resolvedInfo.id == id { state.flows[id]?.info = resolvedInfo }
             state.flows[id]?.watchdog = nil
@@ -145,13 +151,32 @@ final class FlowRegistry: Sendable {
         timer.cancel()
     }
 
+    func setFlowRouting(_ id: UUID, proxyID: ProxyID?, app: AppTrafficAttribution?) {
+        state.withLock {
+            $0.flows[id]?.proxyID = proxyID
+            $0.flows[id]?.appAttribution = app
+        }
+    }
+
     func update(_ id: UUID, stats: RelayStats) {
-        state.withLock { $0.flows[id]?.stats = stats }
+        let change = state.withLock { state -> (ProxyID, AppTrafficAttribution, RelayStats)? in
+            guard let entry = state.flows[id] else { return nil }
+            state.flows[id]?.lastRecordedStats = stats
+            guard let proxyID = entry.proxyID, let app = entry.appAttribution else { return nil }
+            return (proxyID, app, entry.lastRecordedStats)
+        }
+        guard let (proxyID, app, previous) = change else { return }
+        let up = stats.bytesUp >= previous.bytesUp ? stats.bytesUp - previous.bytesUp : stats.bytesUp
+        let down = stats.bytesDown >= previous.bytesDown ? stats.bytesDown - previous.bytesDown : stats.bytesDown
+        guard up != 0 || down != 0 else { return }
+        if traffic.recordDelta(proxyID: proxyID, app: app, deltaUp: up, deltaDown: down) {
+            abortFlows(forProxy: proxyID, reason: .proxyQuotaExceeded)
+        }
     }
 
     func hasTransferredBytes(_ id: UUID) -> Bool {
         state.withLock {
-            guard let stats = $0.flows[id]?.stats else { return false }
+            guard let stats = $0.flows[id]?.lastRecordedStats else { return false }
             return stats.bytesUp != 0 || stats.bytesDown != 0
         }
     }
@@ -192,6 +217,19 @@ final class FlowRegistry: Sendable {
     /// they fetched immediately before the provider detached this session.
     func stopAccepting() {
         state.withLock { $0.stopping = true }
+    }
+
+    func abortFlows(forProxy proxyID: ProxyID, reason: ProxyFailureReason) {
+        let cancellations = state.withLock { state in
+            var callbacks: [@Sendable (ProxyFailureReason) -> Void] = []
+            for (id, entry) in state.flows where entry.proxyID == proxyID && entry.cancellationReason == nil {
+                state.flows[id]?.cancellationReason = reason
+                callbacks.append(entry.cancel)
+            }
+            return callbacks
+        }
+        // Closing a transport may synchronously re-enter the registry.
+        for cancel in cancellations { cancel(reason) }
     }
 
     func abortAll(timeout: TimeInterval) async {

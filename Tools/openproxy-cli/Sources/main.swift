@@ -8,17 +8,19 @@ Usage:
   openproxy-cli list-apps
   openproxy-cli list-proxies
   openproxy-cli list-rules
+  openproxy-cli traffic-stats
   openproxy-cli dry-run --app NAME --host HOST --port PORT --proto tcp|udp
   openproxy-cli export-sanitized
   openproxy-cli --mcp
 
 Read-only CLI for querying the local OpenProxy configuration as JSON.
+traffic-stats reports saved current-period usage and the five busiest apps per proxy.
 Dry-run evaluates rules offline without opening network connections.
 --mcp runs a newline-delimited JSON-RPC 2.0 MCP server over stdio.
 """
 
 private typealias Object = [String: Any]
-private enum QueryError: Error { case invalidArguments, unreadableConfig }
+private enum QueryError: Error { case invalidArguments, unreadableConfig, unreadableLedger }
 
 private func encodeJSON(_ value: some Encodable) throws -> Data {
     let encoder = JSONEncoder()
@@ -49,13 +51,70 @@ private func loadConfig() throws -> RoutingConfig? {
             if !validHost(host) { config.proxies[i].host = "[redacted]" }
             let name = config.proxies[i].name
             if name.contains("@") && name.contains(":") { config.proxies[i].name = "[redacted]" }
+            if let sshHost = config.proxies[i].sshTunnel?.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines),
+               !validHost(sshHost) {
+                config.proxies[i].sshTunnel?.remoteHost = "[redacted]"
+            }
+            if let host = config.proxies[i].hysteria2?.serverHost, !validHost(host) {
+                config.proxies[i].hysteria2?.serverHost = "[redacted]"
+            }
+            if let host = config.proxies[i].vlessReality?.serverHost, !validHost(host) {
+                config.proxies[i].vlessReality?.serverHost = "[redacted]"
+            }
         }
         return config
-    } catch CocoaError.fileReadNoSuchFile {
+    } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
         return nil
     } catch {
         throw QueryError.unreadableConfig
     }
+}
+
+private func loadTrafficLedger() throws -> TrafficLedger {
+    let url = URL.applicationSupportDirectory.appending(path: "OpenProxy/traffic-ledger.json")
+    do {
+        let ledger = try JSONDecoder().decode(TrafficLedger.self, from: Data(contentsOf: url))
+        guard ledger.schemaVersion == TrafficLedger.currentSchemaVersion else { throw QueryError.unreadableLedger }
+        return ledger
+    } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError {
+        return TrafficLedger()
+    } catch {
+        throw QueryError.unreadableLedger
+    }
+}
+
+// IDs can contain home paths, and proxy names can embed hosts. Export only the
+// proxy UUID, counters and plain app labels, even for hand-edited ledgers.
+private func trafficAppSummary(_ app: AppTrafficRecord) -> Object {
+    let safeCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: " -_+()"))
+    let isPlainName = app.displayName.unicodeScalars.allSatisfy { safeCharacters.contains($0) }
+    return [
+        "displayName": isPlainName ? app.displayName : "[redacted]",
+        "bytesUp": app.bytesUp, "bytesDown": app.bytesDown,
+        "totalBytes": app.totalBytes, "flowCount": app.flowCount
+    ]
+}
+
+private func trafficStatsJSON(for config: RoutingConfig) throws -> Data {
+    let ledger = try loadTrafficLedger()
+    let now = Date()
+    let proxies = config.proxies.sorted { $0.id.uuidString < $1.id.uuidString }
+    let rows = try proxies.map { proxy -> Object in
+        let summary = ledger.summary(for: proxy, now: now)
+        let period = TrafficBillingPeriod.current(resetDay: proxy.quotaPolicy?.resetDayOfMonth ?? 1, now: now)
+        guard summary.periodKey == period.periodKey, summary.proxyID == proxy.id else { throw QueryError.unreadableLedger }
+        let quota = proxy.quotaPolicy.flatMap { $0.isEnabled ? $0 : nil }
+        let exceeded = summary.bypassedForPeriodKey != summary.periodKey
+            && quota?.isExceeded(bytesUp: summary.bytesUp, bytesDown: summary.bytesDown) == true
+        return [
+            "proxyID": proxy.id.uuidString, "periodKey": summary.periodKey,
+            "bytesUp": summary.bytesUp, "bytesDown": summary.bytesDown, "totalBytes": summary.totalBytes,
+            "quotaLimitBytes": quota?.monthlyLimitBytes as Any, "quotaDirection": quota?.direction.rawValue as Any,
+            "isQuotaExceeded": exceeded,
+            "topApps": summary.sortedAppsByTotal.prefix(5).map(trafficAppSummary)
+        ]
+    }
+    return try JSONSerialization.data(withJSONObject: rows, options: .sortedKeys)
 }
 
 private enum ExtensionStatus: String {
@@ -156,6 +215,7 @@ private enum Command: String {
     case listApps = "list-apps"
     case listProxies = "list-proxies"
     case listRules = "list-rules"
+    case trafficStats = "traffic-stats"
     case dryRun = "dry-run"
     case exportSanitized = "export-sanitized"
 
@@ -176,14 +236,23 @@ private enum Command: String {
                 var entry: Object = [
                     "id": proxy.id.uuidString, "name": proxy.name, "proto": proxy.proto.rawValue,
                     "host": proxy.host, "port": proxy.port, "isDefault": proxy.isDefault,
-                    "requiresAuth": proxy.requiresAuth
+                    "requiresAuth": proxy.requiresAuth, "isSSHTunnel": proxy.isSSHTunnel,
+                    "isHysteria2": proxy.isHysteria2, "isVLESSReality": proxy.isVLESSReality
                 ]
+                entry["remoteHost"] = proxy.managedRemoteHost
+                entry["remotePort"] = proxy.managedRemotePort
+                if let ssh = proxy.sshTunnel {
+                    entry["sshRemoteHost"] = ssh.remoteHost
+                    entry["sshRemotePort"] = ssh.remotePort
+                }
                 entry["fallbackProxyID"] = proxy.fallbackProxyID?.uuidString
                 return entry
             }
             return try JSONSerialization.data(withJSONObject: proxies, options: .sortedKeys)
         case .listRules:
             return try encodeJSON(config().domainRules)
+        case .trafficStats:
+            return try trafficStatsJSON(for: config())
         case .dryRun:
             // Authentication policy affects matching. Only the resulting decision leaves this process.
             let request = try dryRunRequest(arguments)
@@ -328,6 +397,9 @@ do {
 } catch QueryError.invalidArguments {
     FileHandle.standardError.write(Data("Invalid arguments\n\(usage)\n".utf8))
     exit(2)
+} catch QueryError.unreadableLedger {
+    FileHandle.standardError.write(Data("Unable to read OpenProxy traffic ledger\n".utf8))
+    exit(1)
 } catch {
     FileHandle.standardError.write(Data("Unable to read OpenProxy configuration or write output\n".utf8))
     exit(1)

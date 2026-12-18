@@ -3,17 +3,29 @@ import Foundation
 enum HardBypassFilter {
     static func upstreamEndpoints(_ proxies: [ProxyEndpoint]) -> Set<DialTarget> {
         var endpoints = Set<DialTarget>()
-        for proxy in proxies {
-            let host = proxy.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        func insertEndpoint(rawHost: String, port: UInt16) {
+            let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
             if let literal = DestinationClassifier.parseIP(host) {
-                endpoints.insert(.ip(literal.ip, proxy.port))
+                endpoints.insert(.ip(literal.ip, port))
             } else if !host.isEmpty {
                 let name = DestinationClassifier.dnsKey(host)
-                endpoints.insert(.host(name, proxy.port))
+                endpoints.insert(.host(name, port))
                 if name == "localhost" {
-                    endpoints.insert(.ip("127.0.0.1", proxy.port))
-                    endpoints.insert(.ip("::1", proxy.port))
+                    endpoints.insert(.ip("127.0.0.1", port))
+                    endpoints.insert(.ip("::1", port))
                 }
+            }
+        }
+        for proxy in proxies {
+            insertEndpoint(rawHost: proxy.host, port: proxy.port)
+            if let ssh = proxy.sshTunnel {
+                insertEndpoint(rawHost: ssh.remoteHost, port: ssh.remotePort)
+            }
+            if let hy2 = proxy.hysteria2 {
+                insertEndpoint(rawHost: hy2.serverHost, port: hy2.serverPort)
+            }
+            if let vless = proxy.vlessReality {
+                insertEndpoint(rawHost: vless.serverHost, port: vless.serverPort)
             }
         }
         return endpoints

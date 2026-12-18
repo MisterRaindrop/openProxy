@@ -57,4 +57,60 @@ struct ContractsTests {
         #expect(RoutingConfig(isMasterEnabled: true, proxies: [proxy], domainRules: [proxyAny]).hasAnyEnabledUDPRule)
         #expect(!RoutingConfig(isMasterEnabled: true, proxies: [proxy], domainRules: [directAny]).hasAnyEnabledUDPRule)
     }
+
+    @Test("SSHTunnelConfig round-trips, sanitizes exports, and auto-bypasses remote SSH endpoint")
+    func sshTunnelConfigContractsAndBypass() throws {
+        let ssh = SSHTunnelConfig(
+            remoteHost: "203.0.113.10",
+            remotePort: 22,
+            username: "alice",
+            identityFilePath: "~/.ssh/id_ed25519",
+            serverAliveInterval: 20
+        )
+        let proxy = ProxyEndpoint(
+            name: "GCP US-West",
+            proto: .socks5,
+            host: "127.0.0.1",
+            port: 1080,
+            sshTunnel: ssh
+        )
+        let sshBinaryRule = AppRule(
+            displayName: "ssh",
+            target: .executablePath(path: "/usr/bin/ssh", signingIdentifier: "com.apple.ssh"),
+            outlet: .proxy(proxy.id)
+        )
+        let config = RoutingConfig(
+            revision: 3,
+            ownerUID: 501,
+            isMasterEnabled: true,
+            proxies: [proxy],
+            appRules: [sshBinaryRule]
+        )
+
+        // Codable round-trip
+        let encoded = try ConfigCodec.encode(config)
+        let decoded = try ConfigCodec.decode(encoded)
+        #expect(decoded == config)
+        #expect(decoded.proxies[0].isSSHTunnel)
+        #expect(decoded.proxies[0].sshTunnel?.displayTarget == "alice@203.0.113.10")
+
+        // Sanitized export strips SSH username & local key path while preserving remote host/port
+        let exported = try ConfigCodec.exportSanitizedJSON(config)
+        let sanitized = try ConfigCodec.decode(exported)
+        #expect(sanitized.proxies[0].sshTunnel?.remoteHost == "203.0.113.10")
+        #expect(sanitized.proxies[0].sshTunnel?.remotePort == 22)
+        #expect(sanitized.proxies[0].sshTunnel?.username == "")
+        #expect(sanitized.proxies[0].sshTunnel?.identityFilePath == "")
+
+        // Anti-loop: even if /usr/bin/ssh is matched by an AppRule, dialing the SSH tunnel remote must bypass
+        let snapshot = CompiledRoutingSnapshot(config: config)
+        let sshIdentity = IdentityResolution.resolved(
+            ProcessIdentity(pid: 123, uid: 501, executablePath: "/usr/bin/ssh", signingIdentifier: "com.apple.ssh")
+        )
+        let toRemoteSSH = DestinationClassifier.classify(
+            remoteIP: "203.0.113.10", remoteHostname: nil, port: 22, transport: .tcp
+        )
+        let decision = RuleMatcher.evaluate(snapshot: snapshot, identity: sshIdentity, destination: toRemoteSSH)
+        #expect(decision.verdict == .passthrough(.upstreamProxyEndpoint))
+    }
 }

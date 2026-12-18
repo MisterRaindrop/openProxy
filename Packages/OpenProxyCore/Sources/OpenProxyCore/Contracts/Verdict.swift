@@ -30,6 +30,7 @@ public enum ProxyFailureReason: String, Codable, Sendable, Equatable, Hashable, 
     case fakeIPWithoutHostname
     case concurrencyLimitExceeded
     case rateLimitCircuitBroken
+    case proxyQuotaExceeded
     case providerStopping
     case flowClosedUnexpectedly
     case rejectedByRule
@@ -52,6 +53,8 @@ public enum ProxyFailureReason: String, Codable, Sendable, Equatable, Hashable, 
             return EHOSTUNREACH
         case .concurrencyLimitExceeded, .rateLimitCircuitBroken:
             return EAGAIN
+        case .proxyQuotaExceeded:
+            return EDQUOT
         case .proxyProtocolError, .flowClosedUnexpectedly, .udpAssociateFailed:
             return ECONNRESET
         case .udpUnsupportedByHTTPProxy:
@@ -85,6 +88,8 @@ public enum ProxyFailureReason: String, Codable, Sendable, Equatable, Hashable, 
             return "达到并发握手或活跃连接上限"
         case .rateLimitCircuitBroken:
             return "短时间建连频率异常，已触发防回环限流"
+        case .proxyQuotaExceeded:
+            return "代理已达到本月流量上限，已自动熔断"
         case .providerStopping:
             return "透明代理正在停止"
         case .flowClosedUnexpectedly:

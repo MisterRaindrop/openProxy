@@ -26,6 +26,14 @@ public enum ConfigCodec {
             sanitized.proxies[index].credentialKey = nil
             // Consent to send plaintext credentials must not transfer to a new installation.
             sanitized.proxies[index].allowPlaintextRemoteAuth = false
+            if sanitized.proxies[index].sshTunnel != nil {
+                sanitized.proxies[index].sshTunnel?.username = ""
+                sanitized.proxies[index].sshTunnel?.identityFilePath = ""
+            }
+            sanitized.proxies[index].hysteria2?.password = ""
+            sanitized.proxies[index].vlessReality?.uuid = ""
+            sanitized.proxies[index].vlessReality?.publicKey = ""
+            sanitized.proxies[index].vlessReality?.shortID = ""
         }
         return try encode(sanitized)
     }

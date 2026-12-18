@@ -33,8 +33,8 @@ public enum SidebarSection: String, CaseIterable, Identifiable, Hashable, Sendab
             )
         case .proxies:
             return L10n.t(
-                "管理多个上游 SOCKS5 / HTTP CONNECT 代理、默认出口与主备故障转移，密码存入 Keychain",
-                "Manage multiple upstream SOCKS5 / HTTP CONNECT proxies, default outlets, and failover with Keychain-backed passwords"
+                "管理 SOCKS5、HTTP CONNECT、SSH、Hysteria 2 和 VLESS+REALITY 代理、默认出口与主备故障转移",
+                "Manage SOCKS5, HTTP CONNECT, SSH, Hysteria 2, and VLESS+REALITY proxies, default outlets, and failover"
             )
         case .rules:
             return L10n.t(
@@ -169,6 +169,10 @@ public final class AppViewModel {
     private let connections: any ConnectionObserving
     private let configEditor: any ConfigEditing
     private let launchAtLogin: any LaunchAtLoginControlling
+    private let sshTunnels: any SSHTunnelManaging
+    private let singBoxTunnels: any SingBoxTunnelManaging
+    private let trafficObserver: (any TrafficObserving)?
+    private let trafficLedgerStore: any TrafficLedgerStoring
 
     // MARK: - Navigation & Global State
 
@@ -200,6 +204,42 @@ public final class AppViewModel {
     public var probeReportsByProxyID: [ProxyID: ProbeReport] = [:]
     public var latestProbeReport: ProbeReport?
     public var proxySheetMode: ProxyFormSheetMode?
+    public var sshTunnelStatesByProxyID: [ProxyID: SSHTunnelState] = [:]
+    public var singBoxTunnelStatesByProxyID: [ProxyID: SSHTunnelState] = [:]
+    public var singBoxBinaryPath: String?
+    // Both managers share user intent. Quota enforcement never changes it.
+    private var manuallyStartedSSHTunnelIDs: Set<ProxyID> = []
+    private var manuallyPausedSSHTunnelIDs: Set<ProxyID> = []
+
+    // MARK: - Traffic & Quotas
+
+    private enum TrafficPreferenceKey {
+        static let displayMode = "openproxy.traffic.displayMode"
+        static let defaultQuotaDirection = "openproxy.traffic.defaultQuotaDirection"
+        static let showAppBreakdownInProxyCards = "openproxy.traffic.showAppBreakdownInProxyCards"
+        static let enableQuotaWarnings = "openproxy.traffic.enableQuotaWarnings"
+    }
+
+    public var trafficDisplayMode: TrafficDisplayMode {
+        didSet { UserDefaults.standard.set(trafficDisplayMode.rawValue, forKey: TrafficPreferenceKey.displayMode) }
+    }
+    public var defaultQuotaDirection: TrafficQuotaDirection {
+        didSet { UserDefaults.standard.set(defaultQuotaDirection.rawValue, forKey: TrafficPreferenceKey.defaultQuotaDirection) }
+    }
+    public var showAppBreakdownInProxyCards: Bool {
+        didSet { UserDefaults.standard.set(showAppBreakdownInProxyCards, forKey: TrafficPreferenceKey.showAppBreakdownInProxyCards) }
+    }
+    public var enableQuotaWarnings: Bool {
+        didSet { UserDefaults.standard.set(enableQuotaWarnings, forKey: TrafficPreferenceKey.enableQuotaWarnings) }
+    }
+
+    public var trafficLedger: TrafficLedger = TrafficLedger()
+    public var exceededProxyIDs: Set<ProxyID> = []
+    private var notifiedMilestones: Set<String> = []
+    private var syncedTrafficPeriods: [ProxyID: String] = [:]
+    private var clearedSessionWatermarks: [String: TrafficLedger.ProxySessionWatermark] = [:]
+    private var trafficFetchGeneration: UInt64 = 0
+    private var trafficLedgerLoadFailed = false
 
     // MARK: - Profile & Rules Sheet State
 
@@ -231,7 +271,10 @@ public final class AppViewModel {
 
     private var hasStarted = false
     private var stateObservationTask: Task<Void, Never>?
+    private var sshStateObservationTask: Task<Void, Never>?
+    private var singBoxStateObservationTask: Task<Void, Never>?
     private var connectionPollingTask: Task<Void, Never>?
+    private var trafficPollingTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
 
     public init(
@@ -242,6 +285,10 @@ public final class AppViewModel {
         connections: any ConnectionObserving,
         configEditor: any ConfigEditing,
         launchAtLogin: any LaunchAtLoginControlling = FakeLaunchAtLoginController(),
+        sshTunnels: any SSHTunnelManaging = FakeSSHTunnelManager(),
+        singBoxTunnels: any SingBoxTunnelManaging = FakeSingBoxTunnelManager(),
+        trafficObserver: (any TrafficObserving)? = nil,
+        trafficLedgerStore: any TrafficLedgerStoring = FakeTrafficLedgerStore(),
         isPreviewFakeMode: Bool = false
     ) {
         self.tunnel = tunnel
@@ -251,6 +298,17 @@ public final class AppViewModel {
         self.connections = connections
         self.configEditor = configEditor
         self.launchAtLogin = launchAtLogin
+        self.sshTunnels = sshTunnels
+        self.singBoxTunnels = singBoxTunnels
+        self.trafficObserver = trafficObserver
+        self.trafficLedgerStore = trafficLedgerStore
+        let defaults = UserDefaults.standard
+        self.trafficDisplayMode = defaults.string(forKey: TrafficPreferenceKey.displayMode)
+            .flatMap(TrafficDisplayMode.init(rawValue:)) ?? .both
+        self.defaultQuotaDirection = defaults.string(forKey: TrafficPreferenceKey.defaultQuotaDirection)
+            .flatMap(TrafficQuotaDirection.init(rawValue:)) ?? .total
+        self.showAppBreakdownInProxyCards = defaults.object(forKey: TrafficPreferenceKey.showAppBreakdownInProxyCards) as? Bool ?? true
+        self.enableQuotaWarnings = defaults.object(forKey: TrafficPreferenceKey.enableQuotaWarnings) as? Bool ?? true
         self.isPreviewFakeMode = isPreviewFakeMode
         self.isLaunchAtLoginEnabled = launchAtLogin.isEnabled
     }
@@ -383,6 +441,7 @@ public final class AppViewModel {
         hasStarted = true
 
         isLaunchAtLoginEnabled = launchAtLogin.isEnabled
+        singBoxBinaryPath = await singBoxTunnels.resolvedBinaryPath()
 
         do {
             let loaded = try await configEditor.loadConfig()
@@ -395,8 +454,26 @@ public final class AppViewModel {
             )
         }
 
+        do {
+            trafficLedger = try await trafficLedgerStore.loadLedger()
+        } catch {
+            // Never replace an unreadable or newer ledger with an empty one on the next poll.
+            trafficLedgerLoadFailed = true
+            bannerErrorMessage = L10n.t(
+                "读取流量账本失败，已暂停写入以保留原文件",
+                "Unable to load the traffic ledger. Writes are paused to preserve the file."
+            )
+        }
+        recomputeExceededProxyIDs()
+
         tunnelState = await tunnel.currentState
         updateAppliedRevision(from: tunnelState)
+        if tunnelState.isRunning {
+            await refreshTrafficUsageNow()
+            if syncedTrafficPeriods.isEmpty {
+                await syncTrafficBaselinesToExtension()
+            }
+        }
 
         stateObservationTask?.cancel()
         stateObservationTask = Task { [weak self] in
@@ -404,22 +481,62 @@ public final class AppViewModel {
             let stream = await self.tunnel.stateStream()
             for await newState in stream {
                 if Task.isCancelled { break }
-                self.handleTunnelStateUpdate(newState)
+                await self.handleTunnelStateUpdate(newState)
+            }
+        }
+
+        sshStateObservationTask?.cancel()
+        sshStateObservationTask = Task { [weak self] in
+            guard let self else { return }
+            let stream = await self.sshTunnels.stateStream()
+            for await newStates in stream {
+                if Task.isCancelled { break }
+                self.sshTunnelStatesByProxyID = newStates
+            }
+        }
+
+        singBoxStateObservationTask?.cancel()
+        singBoxStateObservationTask = Task { [weak self] in
+            guard let stream = await self?.singBoxTunnels.stateStream() else { return }
+            for await newStates in stream {
+                guard let self, !Task.isCancelled else { break }
+                self.singBoxTunnelStatesByProxyID = newStates
             }
         }
 
         if tunnelState.isRunning {
             await refreshHealthQuietly()
+            if appliedRevision < desiredRevision {
+                await pushConfigToTunnelIfReady()
+            }
         } else if case .stopped = tunnelState, config.hasAnyEnabledProxyRule {
             await pushConfigToTunnelIfReady()
+        }
+        await reconcileManagedTunnels()
+
+        if trafficObserver != nil {
+            trafficPollingTask = Task { [weak self] in
+                while !Task.isCancelled && self != nil {
+                    if let self, self.tunnelState.isRunning {
+                        await self.refreshTrafficUsageNow()
+                    }
+                    try? await Task.sleep(for: .seconds(5))
+                }
+            }
         }
     }
 
     public func stopObserving() {
         stateObservationTask?.cancel()
         stateObservationTask = nil
+        sshStateObservationTask?.cancel()
+        sshStateObservationTask = nil
+        singBoxStateObservationTask?.cancel()
+        singBoxStateObservationTask = nil
         connectionPollingTask?.cancel()
         connectionPollingTask = nil
+        trafficPollingTask?.cancel()
+        trafficPollingTask = nil
         toastDismissTask?.cancel()
         toastDismissTask = nil
     }
@@ -427,6 +544,9 @@ public final class AppViewModel {
     /// Invoked during app termination to enforce the "App exits -> tunnel stops" invariant.
     public func shutdownForTermination() async {
         stopObserving()
+        await refreshTrafficUsageNow()
+        await sshTunnels.stopAll()
+        await singBoxTunnels.stopAll()
         do {
             try await tunnel.stopTunnel()
         } catch {
@@ -434,12 +554,22 @@ public final class AppViewModel {
         }
     }
 
-    private func handleTunnelStateUpdate(_ newState: TunnelState) {
+    private func handleTunnelStateUpdate(_ newState: TunnelState) async {
+        let previous = tunnelState
         tunnelState = newState
         updateAppliedRevision(from: newState)
-        if case .connected = newState {
+        if case .connected(_, let sessionID) = newState {
+            // Same-session config changes sync after applyConfig returns.
+            if case .connected(_, sessionID) = previous { return }
             bannerErrorMessage = nil
-            Task { await refreshHealthQuietly() }
+            syncedTrafficPeriods.removeAll()
+            await refreshTrafficUsageNow()
+            if syncedTrafficPeriods.isEmpty {
+                await syncTrafficBaselinesToExtension()
+            }
+            await refreshHealthQuietly()
+        } else if !newState.isRunning {
+            syncedTrafficPeriods.removeAll()
         }
     }
 
@@ -449,11 +579,168 @@ public final class AppViewModel {
         }
     }
 
+    // MARK: - Monthly Traffic Accounting
+
+    public func trafficSummary(for proxy: ProxyEndpoint) -> ProxyTrafficPeriodSummary {
+        trafficLedger.summary(for: proxy)
+    }
+
+    public func isProxyQuotaBypassed(_ proxy: ProxyEndpoint) -> Bool {
+        let summary = trafficSummary(for: proxy)
+        return summary.bypassedForPeriodKey == summary.periodKey
+    }
+
+    public func isProxyQuotaExceeded(_ proxy: ProxyEndpoint) -> Bool {
+        guard let policy = proxy.quotaPolicy, policy.isEnabled else { return false }
+        let summary = trafficSummary(for: proxy)
+        return summary.bypassedForPeriodKey != summary.periodKey
+            && policy.isExceeded(bytesUp: summary.bytesUp, bytesDown: summary.bytesDown)
+    }
+
+    public func trafficQuotaProgress(
+        for proxy: ProxyEndpoint
+    ) -> (countedBytes: UInt64, limitBytes: UInt64, ratio: Double, tone: StatusTone)? {
+        guard let policy = proxy.quotaPolicy, policy.isEnabled, policy.monthlyLimitBytes > 0 else { return nil }
+        let summary = trafficSummary(for: proxy)
+        let counted = policy.countedBytes(bytesUp: summary.bytesUp, bytesDown: summary.bytesDown)
+        let ratio = policy.usageRatio(bytesUp: summary.bytesUp, bytesDown: summary.bytesDown)
+        let tone: StatusTone = ratio >= 0.95 ? .red : (ratio >= 0.8 ? .amber : .green)
+        return (counted, policy.monthlyLimitBytes, ratio, tone)
+    }
+
+    private func recomputeExceededProxyIDs() {
+        exceededProxyIDs = Set(config.proxies.filter { isProxyQuotaExceeded($0) }.map(\.id))
+    }
+
+    private func syncTrafficBaselinesToExtension() async {
+        guard let trafficObserver else { return }
+        let now = Date()
+        let baselines = config.proxies.map { trafficLedger.baseline(for: $0, now: now) }
+        do {
+            try await trafficObserver.syncTrafficBaselines(baselines)
+            syncedTrafficPeriods = Dictionary(
+                baselines.map { ($0.proxyID, $0.periodKey) }, uniquingKeysWith: { first, _ in first }
+            )
+        } catch {
+            // Retry on the next successful poll, including a failed same-period reset or bypass.
+            syncedTrafficPeriods.removeAll()
+        }
+    }
+
+    public func refreshTrafficUsageNow() async {
+        guard let trafficObserver else { return }
+        trafficFetchGeneration &+= 1
+        let generation = trafficFetchGeneration
+        guard let snapshot = try? await trafficObserver.fetchTrafficUsage(),
+              !Task.isCancelled, generation == trafficFetchGeneration else { return }
+
+        // Clearing the file must not turn a cumulative session replay into new usage.
+        if !clearedSessionWatermarks.isEmpty {
+            let prefix = snapshot.sessionID.uuidString + "|"
+            trafficLedger.sessionWatermarks = clearedSessionWatermarks.filter { $0.key.hasPrefix(prefix) }
+            clearedSessionWatermarks.removeAll()
+        }
+        let previouslyExceeded = exceededProxyIDs
+        let exceeded = trafficLedger.merge(snapshot: snapshot, proxies: config.proxies)
+        exceededProxyIDs = exceeded
+        // A partial snapshot only reports exceedances for the proxies it contains.
+        if snapshot.proxies.count < config.proxies.count {
+            recomputeExceededProxyIDs()
+        }
+        if !trafficLedgerLoadFailed {
+            try? await trafficLedgerStore.saveLedger(trafficLedger)
+        }
+
+        for proxy in config.proxies where exceededProxyIDs.contains(proxy.id) && quotaBlocksManagedTunnel(proxy) {
+            // The first over-limit snapshot can arrive before the manager's state stream.
+            if !previouslyExceeded.contains(proxy.id) || managedTunnelState(for: proxy).isActive {
+                await stopManagedTunnel(proxy)
+            }
+        }
+        if enableQuotaWarnings { notifyQuotaMilestones() }
+        if config.proxies.contains(where: { syncedTrafficPeriods[$0.id] != trafficSummary(for: $0).periodKey }) {
+            await syncTrafficBaselinesToExtension()
+        }
+        if !previouslyExceeded.isSubset(of: exceededProxyIDs) {
+            await reconcileManagedTunnels()
+        }
+    }
+
+    private func notifyQuotaMilestones() {
+        var messages: [String] = []
+        for proxy in config.proxies {
+            guard let progress = trafficQuotaProgress(for: proxy), progress.ratio >= 0.8 else { continue }
+            let periodKey = trafficSummary(for: proxy).periodKey
+            var reached: [String] = []
+            for milestone in [80, 95, 100] where progress.ratio >= Double(milestone) / 100 {
+                let key = "\(proxy.id.uuidString)|\(periodKey)|\(milestone)"
+                if notifiedMilestones.insert(key).inserted { reached.append("\(milestone)%") }
+            }
+            guard !reached.isEmpty else { continue }
+            let percentages = reached.joined(separator: " / ")
+            var message = L10n.t(
+                "「\(proxy.name)」本期流量已达到配额的 \(percentages)",
+                "\"\(proxy.name)\" reached \(percentages) of its traffic quota for this period."
+            )
+            if isProxyQuotaExceeded(proxy) {
+                message += L10n.t("，已暂停代理", " Proxy blocked.")
+            }
+            messages.append(message)
+        }
+        if !messages.isEmpty { showToast(messages.joined(separator: "\n")) }
+    }
+
+    public func resetProxyTraffic(for proxyID: ProxyID) async {
+        guard let proxy = config.proxy(id: proxyID) else { return }
+        if tunnelState.isRunning { await refreshTrafficUsageNow() }
+        trafficLedger.resetCurrentPeriod(for: proxy)
+        await applyTrafficChange(L10n.t(
+            "已重置「\(proxy.name)」本期流量", "Reset traffic for \"\(proxy.name)\" for this period"
+        ))
+    }
+
+    public func setProxyQuotaBypassed(_ bypassed: Bool, for proxyID: ProxyID) async {
+        guard let proxy = config.proxy(id: proxyID) else { return }
+        if tunnelState.isRunning { await refreshTrafficUsageNow() }
+        trafficLedger.setBypassed(bypassed, for: proxy)
+        await applyTrafficChange(
+            bypassed
+                ? L10n.t("本期已忽略「\(proxy.name)」的流量限制", "Bypassed the quota for \"\(proxy.name)\" for this period")
+                : L10n.t("已恢复「\(proxy.name)」的流量限制", "Restored quota enforcement for \"\(proxy.name)\"")
+        )
+    }
+
+    public func clearAllTrafficLedger() async {
+        if tunnelState.isRunning { await refreshTrafficUsageNow() }
+        if !trafficLedger.sessionWatermarks.isEmpty {
+            clearedSessionWatermarks = trafficLedger.sessionWatermarks
+        }
+        trafficLedger.clearAll()
+        trafficLedgerLoadFailed = false
+        await applyTrafficChange(L10n.t("已清空全部流量统计", "Cleared all traffic statistics"))
+    }
+
+    private func applyTrafficChange(_ message: String) async {
+        trafficFetchGeneration &+= 1
+        recomputeExceededProxyIDs()
+        if !trafficLedgerLoadFailed, (try? await trafficLedgerStore.saveLedger(trafficLedger)) != nil {
+            showToast(message)
+        } else {
+            bannerErrorMessage = L10n.t(
+                "流量变更仅在本次运行中生效，未能写入账本",
+                "Traffic changes apply to this session only. The ledger could not be saved."
+            )
+        }
+        await syncTrafficBaselinesToExtension()
+        await reconcileManagedTunnels()
+    }
+
     // MARK: - Config Persistence & Reconciliation
 
     @discardableResult
     private func persistAndApply(
         syncActiveProfile: Bool = true,
+        afterSave: () async -> Void = {},
         _ mutate: (inout RoutingConfig) -> Void
     ) async -> Bool {
         isSyncingConfig = true
@@ -479,8 +766,139 @@ public final class AppViewModel {
             return false
         }
 
+        recomputeExceededProxyIDs()
+        await afterSave()
+        // Publish remote endpoints to the extension's bypass filter before launching tunnels.
         await pushConfigToTunnelIfReady()
+        await reconcileManagedTunnels()
         return true
+    }
+
+    // MARK: - Managed Tunnel Lifecycle
+
+    public func sshTunnelState(for proxyID: ProxyID) -> SSHTunnelState {
+        sshTunnelStatesByProxyID[proxyID] ?? .stopped
+    }
+
+    public func managedTunnelState(for proxy: ProxyEndpoint) -> SSHTunnelState {
+        if proxy.isSSHTunnel { return sshTunnelState(for: proxy.id) }
+        if proxy.isSingBoxTunnel { return singBoxTunnelStatesByProxyID[proxy.id] ?? .stopped }
+        return .stopped
+    }
+
+    private func quotaBlocksManagedTunnel(_ proxy: ProxyEndpoint) -> Bool {
+        proxy.isManagedTunnel && proxy.quotaPolicy?.exceededAction == .blockAndStopSSH && isProxyQuotaExceeded(proxy)
+    }
+
+    private func canStartManagedTunnel(_ proxy: ProxyEndpoint) -> Bool {
+        guard proxy.isManagedTunnel else { return false }
+        guard quotaBlocksManagedTunnel(config.proxy(id: proxy.id) ?? proxy) else { return true }
+        showToast(L10n.t(
+            "「\(proxy.name)」已达到流量上限，解除限制后才能连接隧道",
+            "\"\(proxy.name)\" reached its quota. Lift the limit to connect the tunnel."
+        ))
+        return false
+    }
+
+    private func desiredActiveManagedTunnelProxies(matching kind: (ProxyEndpoint) -> Bool) -> [ProxyEndpoint] {
+        config.proxies.filter { proxy in
+            guard kind(proxy) else { return false }
+            if manuallyPausedSSHTunnelIDs.contains(proxy.id) || quotaBlocksManagedTunnel(proxy) {
+                return false
+            }
+            return config.isMasterEnabled || manuallyStartedSSHTunnelIDs.contains(proxy.id)
+        }
+    }
+
+    private func reconcileManagedTunnels() async {
+        let validManagedIDs = Set(config.proxies.filter(\.isManagedTunnel).map(\.id))
+        manuallyStartedSSHTunnelIDs.formIntersection(validManagedIDs)
+        manuallyPausedSSHTunnelIDs.formIntersection(validManagedIDs)
+
+        let activeSSH = desiredActiveManagedTunnelProxies(matching: \.isSSHTunnel)
+        await sshTunnels.reconcile(activeProxies: activeSSH)
+        // Quota or manual intent may have changed while awaiting the SSH manager.
+        let activeSingBox = desiredActiveManagedTunnelProxies(matching: \.isSingBoxTunnel)
+        await singBoxTunnels.reconcile(activeProxies: activeSingBox)
+    }
+
+    private func markManagedTunnelStarted(_ id: ProxyID) {
+        manuallyPausedSSHTunnelIDs.remove(id)
+        manuallyStartedSSHTunnelIDs.insert(id)
+    }
+
+    private func ensureManagedTunnelConnected(_ proxy: ProxyEndpoint) async -> SSHTunnelState? {
+        guard canStartManagedTunnel(proxy) else { return nil }
+        markManagedTunnelStarted(proxy.id)
+        if proxy.isSSHTunnel { return await sshTunnels.ensureConnected(proxy) }
+        return await singBoxTunnels.ensureConnected(proxy)
+    }
+
+    private func stopManagedTunnel(_ proxy: ProxyEndpoint) async {
+        if proxy.isSSHTunnel {
+            await sshTunnels.stop(proxyID: proxy.id)
+        } else if proxy.isSingBoxTunnel {
+            await singBoxTunnels.stop(proxyID: proxy.id)
+        }
+    }
+
+    public func connectManagedTunnel(_ proxy: ProxyEndpoint) async {
+        guard let state = await ensureManagedTunnelConnected(proxy) else { return }
+        showManagedTunnelResult(state, for: proxy)
+    }
+
+    private func showManagedTunnelResult(_ state: SSHTunnelState, for proxy: ProxyEndpoint) {
+        switch state {
+        case .connected(_, let port):
+            showToast(L10n.t(
+                "隧道「\(proxy.name)」已连接（127.0.0.1:\(port)）",
+                "Tunnel \"\(proxy.name)\" connected (127.0.0.1:\(port))"
+            ))
+        case .failed(let reason):
+            showToast(L10n.t("隧道「\(proxy.name)」连接失败：\(reason)", "Tunnel \"\(proxy.name)\" failed: \(reason)"))
+        case .reconnecting(_, let reason):
+            showToast(L10n.t(
+                "隧道「\(proxy.name)」正在重连：\(reason ?? "等待远端响应")",
+                "Tunnel \"\(proxy.name)\" reconnecting: \(reason ?? "waiting for remote")"
+            ))
+        case .connecting, .stopped:
+            break
+        }
+    }
+
+    public func disconnectManagedTunnel(_ proxy: ProxyEndpoint) async {
+        guard proxy.isManagedTunnel else { return }
+        manuallyStartedSSHTunnelIDs.remove(proxy.id)
+        manuallyPausedSSHTunnelIDs.insert(proxy.id)
+        await stopManagedTunnel(proxy)
+        showToast(L10n.t("已断开隧道「\(proxy.name)」", "Disconnected tunnel \"\(proxy.name)\""))
+    }
+
+    public func restartManagedTunnel(_ proxy: ProxyEndpoint) async {
+        guard canStartManagedTunnel(proxy) else { return }
+        markManagedTunnelStarted(proxy.id)
+        if proxy.isSSHTunnel {
+            await sshTunnels.restart(proxy)
+            showToast(L10n.t("正在重连 SSH 隧道「\(proxy.name)」…", "Reconnecting SSH tunnel \"\(proxy.name)\"…"))
+        } else {
+            let state = await singBoxTunnels.restart(proxy)
+            showManagedTunnelResult(state, for: proxy)
+        }
+    }
+
+    public func connectSSHTunnel(_ proxy: ProxyEndpoint) async {
+        guard proxy.isSSHTunnel else { return }
+        await connectManagedTunnel(proxy)
+    }
+
+    public func disconnectSSHTunnel(_ proxy: ProxyEndpoint) async {
+        guard proxy.isSSHTunnel else { return }
+        await disconnectManagedTunnel(proxy)
+    }
+
+    public func restartSSHTunnel(_ proxy: ProxyEndpoint) async {
+        guard proxy.isSSHTunnel else { return }
+        await restartManagedTunnel(proxy)
     }
 
     private func pushConfigToTunnelIfReady() async {
@@ -512,8 +930,11 @@ public final class AppViewModel {
                     appliedRevision = result.appliedRevision
                     bannerErrorMessage = nil
                 }
+                await refreshTrafficUsageNow()
+                await syncTrafficBaselinesToExtension()
             } else {
                 if tunnelState.isRunning {
+                    await refreshTrafficUsageNow()
                     let result = try await tunnel.applyConfig(config)
                     appliedRevision = result.appliedRevision
                     if (await tunnel.currentState).isRunning {
@@ -532,6 +953,11 @@ public final class AppViewModel {
     // MARK: - Master Toggle & Apps Management
 
     public func setMasterEnabled(_ enabled: Bool) async {
+        if !enabled {
+            manuallyStartedSSHTunnelIDs.removeAll()
+        } else {
+            manuallyPausedSSHTunnelIDs.removeAll()
+        }
         await persistAndApply { cfg in
             cfg.isMasterEnabled = enabled
         }
@@ -798,9 +1224,23 @@ public final class AppViewModel {
         clearPassword: Bool,
         makeDefault: Bool,
         allowPlaintextRemoteAuth: Bool,
-        fallbackProxyID: ProxyID?
+        fallbackProxyID: ProxyID?,
+        sshTunnel: SSHTunnelConfig? = nil,
+        quotaPolicy: ProxyQuotaPolicy? = nil,
+        hysteria2: Hysteria2Config? = nil,
+        vlessReality: VLESSRealityConfig? = nil
     ) async -> Bool {
-        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tunnelCount = [sshTunnel != nil, hysteria2 != nil, vlessReality != nil].filter { $0 }.count
+        guard tunnelCount <= 1 else {
+            showToast(L10n.t(
+                "SSH、Hysteria 2 和 VLESS+REALITY 只能选择一种隧道类型",
+                "Choose only one tunnel type: SSH, Hysteria 2, or VLESS+REALITY"
+            ))
+            return false
+        }
+        let isManagedTunnel = tunnelCount == 1
+        let effectiveProto: ProxyProtocol = isManagedTunnel ? .socks5 : proto
+        let trimmedHost = isManagedTunnel ? "127.0.0.1" : host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty else {
             showToast(L10n.t("请填写上游代理主机地址", "Please enter an upstream proxy host"))
             return false
@@ -809,28 +1249,81 @@ public final class AppViewModel {
             showToast(L10n.t("请填写 1–65535 之间的有效端口号", "Please enter a valid port between 1 and 65535"))
             return false
         }
+        if isManagedTunnel, config.proxies.contains(where: { $0.id != editingID && $0.isManagedTunnel && $0.port == port }) {
+            showToast(L10n.t(
+                "本地端口 \(port) 已被其他托管隧道占用，请更换端口",
+                "Local port \(port) is already assigned to another managed tunnel"
+            ))
+            return false
+        }
+
+        var normalizedSSH: SSHTunnelConfig?
+        if let ssh = sshTunnel {
+            let remoteHost = ssh.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+            let sshUser = ssh.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let keyPath = ssh.identityFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !remoteHost.isEmpty, ssh.remotePort > 0, !sshUser.isEmpty else {
+                showToast(L10n.t(
+                    "请填写完整的 SSH 远端主机、端口与用户名",
+                    "Please enter valid SSH remote host, port, and username"
+                ))
+                return false
+            }
+            normalizedSSH = SSHTunnelConfig(
+                remoteHost: remoteHost,
+                remotePort: ssh.remotePort,
+                username: sshUser,
+                identityFilePath: keyPath,
+                serverAliveInterval: max(5, ssh.serverAliveInterval)
+            )
+        }
+        if let hysteria2 {
+            guard !hysteria2.serverHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  hysteria2.serverPort > 0,
+                  !hysteria2.password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                showToast(L10n.t(
+                    "请填写 Hysteria 2 服务器地址、有效端口和密码",
+                    "Enter the Hysteria 2 server host, a valid port, and a password"
+                ))
+                return false
+            }
+        }
+        if let vlessReality {
+            let required = [vlessReality.serverHost, vlessReality.uuid, vlessReality.publicKey, vlessReality.sni]
+            guard vlessReality.serverPort > 0,
+                  required.allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }) else {
+                showToast(L10n.t(
+                    "请填写 VLESS+REALITY 服务器地址、有效端口、UUID、公钥和 SNI",
+                    "Enter the VLESS+REALITY server host, a valid port, UUID, public key, and SNI"
+                ))
+                return false
+            }
+        }
 
         let existing = editingID.flatMap { config.proxy(id: $0) }
         let endpointID = existing?.id ?? UUID()
         let key = existing?.credentialKey ?? Self.credentialKey(for: endpointID)
-        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedUser = isManagedTunnel ? "" : username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectivePassword = isManagedTunnel ? "" : password
+        let effectiveClearPassword = isManagedTunnel || clearPassword
+        let effectivePlaintextConsent = !isManagedTunnel && allowPlaintextRemoteAuth
         let previouslyStored = existing.map { hasStoredPassword(for: $0) } ?? false
         let endpointChanged: Bool = {
             guard let existing else { return false }
             let oldHost = existing.host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            return oldHost != trimmedHost.lowercased() || existing.port != port || existing.proto != proto
+            return oldHost != trimmedHost.lowercased() || existing.port != port || existing.proto != effectiveProto
         }()
-        let canReuseStoredPassword = previouslyStored && !clearPassword && !endpointChanged
+        let canReuseStoredPassword = previouslyStored && !effectiveClearPassword && !endpointChanged
 
         let probeDraft = ProxyEndpoint(
             id: endpointID,
             name: name,
-            proto: proto,
+            proto: effectiveProto,
             host: trimmedHost,
             port: port
         )
-        let willHaveAuth = !trimmedUser.isEmpty || !password.isEmpty || canReuseStoredPassword
-        if !probeDraft.isLoopbackHost && willHaveAuth && !allowPlaintextRemoteAuth {
+        let willHaveAuth = !trimmedUser.isEmpty || !effectivePassword.isEmpty || canReuseStoredPassword
+        if !probeDraft.isLoopbackHost && willHaveAuth && !effectivePlaintextConsent {
             showToast(L10n.t(
                 "向非本机代理发送明文认证前，请先勾选风险确认",
                 "Confirm the plaintext remote authentication warning before saving"
@@ -843,11 +1336,11 @@ public final class AppViewModel {
 
         var finalCredentialKey: String? = canReuseStoredPassword ? key : nil
         do {
-            if clearPassword || (endpointChanged && password.isEmpty) {
+            if effectiveClearPassword || (endpointChanged && effectivePassword.isEmpty) {
                 try? credentials.deletePassword(forKey: key)
                 finalCredentialKey = nil
-            } else if !password.isEmpty {
-                try credentials.savePassword(password, forKey: key)
+            } else if !effectivePassword.isEmpty {
+                try credentials.savePassword(effectivePassword, forKey: key)
                 finalCredentialKey = key
             } else if trimmedUser.isEmpty && !canReuseStoredPassword {
                 try? credentials.deletePassword(forKey: key)
@@ -862,9 +1355,13 @@ public final class AppViewModel {
         }
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedName = trimmedName.isEmpty
-            ? (proto == .socks5 ? "SOCKS5 (\(trimmedHost))" : "HTTP (\(trimmedHost))")
-            : trimmedName
+        let resolvedName: String = {
+            if !trimmedName.isEmpty { return trimmedName }
+            if let normalizedSSH { return "SSH (\(normalizedSSH.remoteHost))" }
+            if let hysteria2 { return "Hysteria 2 (\(hysteria2.serverHost))" }
+            if let vlessReality { return "VLESS+REALITY (\(vlessReality.serverHost))" }
+            return effectiveProto == .socks5 ? "SOCKS5 (\(trimmedHost))" : "HTTP (\(trimmedHost))"
+        }()
         let wasEmptyProxies = config.proxies.isEmpty
         let shouldBeDefault = wasEmptyProxies || makeDefault || (existing?.isDefault == true && config.proxies.count == 1)
         let safeFallbackID = (fallbackProxyID == endpointID) ? nil : fallbackProxyID
@@ -872,19 +1369,37 @@ public final class AppViewModel {
         let updatedEndpoint = ProxyEndpoint(
             id: endpointID,
             name: resolvedName,
-            proto: proto,
+            proto: effectiveProto,
             host: trimmedHost,
             port: port,
             username: trimmedUser.isEmpty ? nil : trimmedUser,
             credentialKey: finalCredentialKey,
             isDefault: shouldBeDefault,
-            allowPlaintextRemoteAuth: allowPlaintextRemoteAuth,
-            fallbackProxyID: safeFallbackID
+            allowPlaintextRemoteAuth: effectivePlaintextConsent,
+            fallbackProxyID: safeFallbackID,
+            sshTunnel: normalizedSSH,
+            quotaPolicy: quotaPolicy,
+            hysteria2: hysteria2,
+            vlessReality: vlessReality
         )
 
         var reboundAppCount = 0
 
-        let didSave = await persistAndApply { cfg in
+        let didSave = await persistAndApply(afterSave: {
+            // A quota edit alone must not undo an explicit disconnect.
+            let keepPaused = manuallyPausedSSHTunnelIDs.contains(endpointID)
+                && existing?.quotaPolicy != quotaPolicy && existing?.port == port
+                && existing?.sshTunnel == normalizedSSH && existing?.hysteria2 == hysteria2
+                && existing?.vlessReality == vlessReality
+            if updatedEndpoint.isManagedTunnel && !keepPaused {
+                markManagedTunnelStarted(endpointID)
+            }
+            // Release the previous listener before another manager binds the same port.
+            if let existing, existing.isManagedTunnel,
+               !updatedEndpoint.isManagedTunnel || existing.isSSHTunnel != updatedEndpoint.isSSHTunnel {
+                await stopManagedTunnel(existing)
+            }
+        }) { cfg in
             if shouldBeDefault {
                 for i in cfg.proxies.indices {
                     cfg.proxies[i].isDefault = false
@@ -916,6 +1431,10 @@ public final class AppViewModel {
             }
         }
         guard didSave else { return false }
+        // A connected tunnel already received the baselines after applying the config.
+        if !tunnelState.isRunning || !config.hasAnyEnabledProxyRule {
+            await syncTrafficBaselinesToExtension()
+        }
 
         if reboundAppCount > 0 {
             showToast(L10n.t(
@@ -973,7 +1492,9 @@ public final class AppViewModel {
         }
 
         var resetRuleCount = 0
-        await persistAndApply { cfg in
+        let didSave = await persistAndApply(afterSave: {
+            await stopManagedTunnel(target)
+        }) { cfg in
             let wasDefault = target.isDefault
             cfg.proxies.removeAll(where: { $0.id == proxyID })
 
@@ -1018,6 +1539,7 @@ public final class AppViewModel {
             }
         }
 
+        guard didSave else { return }
         probeReportsByProxyID.removeValue(forKey: proxyID)
         if resetRuleCount > 0 {
             showToast(L10n.t(
@@ -1062,6 +1584,34 @@ public final class AppViewModel {
 
         probingProxyIDs.insert(endpoint.id)
         defer { probingProxyIDs.remove(endpoint.id) }
+
+        if endpoint.isManagedTunnel {
+            guard let state = await ensureManagedTunnelConnected(endpoint) else { return }
+            if case .failed(let reason) = state {
+                let failStage = ProbeStageResult(
+                    name: L10n.t("托管隧道", "Managed Tunnel"),
+                    status: .failed,
+                    detail: reason
+                )
+                let skipped = ProbeStageResult(
+                    name: L10n.t("跳过", "Skipped"),
+                    status: .skipped,
+                    detail: L10n.t("请先修复隧道连接", "Resolve the tunnel connection first")
+                )
+                let report = ProbeReport(
+                    executor: .appProcess,
+                    proxyName: endpoint.name,
+                    tcpConnect: failStage,
+                    tcpTunnel: skipped,
+                    udpAssociate: skipped,
+                    udpEcho: skipped
+                )
+                probeReportsByProxyID[endpoint.id] = report
+                latestProbeReport = report
+                showToast(L10n.t("隧道未能建立：\(reason)", "Tunnel failed: \(reason)"))
+                return
+            }
+        }
 
         let resolvedUser = (overrideUsername ?? endpoint.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPassword: String?
@@ -1670,6 +2220,11 @@ public final class AppViewModel {
             for index in decoded.proxies.indices {
                 decoded.proxies[index].credentialKey = nil
                 decoded.proxies[index].allowPlaintextRemoteAuth = false
+                if decoded.proxies[index].isManagedTunnel {
+                    decoded.proxies[index].proto = .socks5
+                    decoded.proxies[index].host = "127.0.0.1"
+                    decoded.proxies[index].username = nil
+                }
                 if let fb = decoded.proxies[index].fallbackProxyID,
                    fb == decoded.proxies[index].id || !validProxyIDs.contains(fb) {
                     decoded.proxies[index].fallbackProxyID = nil
@@ -1766,6 +2321,10 @@ public final class AppViewModel {
     /// Emergency stop does NOT depend on extension responsiveness; immediately tears down tunnel
     /// and restores macOS system default network path.
     public func emergencyStop() async {
+        manuallyStartedSSHTunnelIDs.removeAll()
+        manuallyPausedSSHTunnelIDs.removeAll()
+        await sshTunnels.stopAll()
+        await singBoxTunnels.stopAll()
         await tunnel.emergencyStop()
         healthInfo = nil
         var updated = config

@@ -110,7 +110,7 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
             record.info, app: rule, process: process, abort: { local.abort($0) }
         ) {
             await record.relayTCP(
-                local, snapshot: snapshot, identity: identity, destination: destination,
+                local, snapshot: snapshot, process: process, destination: destination,
                 initialOutlet: outlet, inspect: inspect
             )
         }
@@ -147,11 +147,23 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
                 record.reject(.missingProxyReference) { relay.abort(.missingProxyReference) }
                 return true
             }
+            if session.traffic.isQuotaExceeded(proxyID: proxyID) {
+                record.reject(.proxyQuotaExceeded) { relay.abort(.proxyQuotaExceeded) }
+                return true
+            }
             let credentials = snapshot.credentials[proxyID]
             let failure = session.registry.start(
                 record.info, app: ruleID, process: process, abort: { relay.abort($0) }
             ) {
                 do {
+                    let app = AppTrafficAttribution.resolve(from: process)
+                    session.registry.setFlowRouting(record.info.id, proxyID: proxyID, app: app)
+                    // Catch a quota crossing between admission and route publication.
+                    guard !session.traffic.isQuotaExceeded(proxyID: proxyID) else {
+                        throw ProxyFailureReason.proxyQuotaExceeded
+                    }
+                    try Task.checkCancellation()
+                    session.traffic.recordFlowStart(proxyID: proxyID, app: app)
                     try await relay.run(endpoint: endpoint, credentials: credentials)
                     record.log(.proxied)
                 } catch {
@@ -229,6 +241,14 @@ final class TransparentProxyProvider: NETransparentProxyProvider, NEAppProxyUDPF
             reply(.health(snapshot.health))
         case .applyConfig:
             runtime.apply(request, install: install, reply: reply)
+        case .fetchTrafficUsage:
+            guard current else { return reply(stale) }
+            reply(.trafficUsage(session.traffic.snapshot(sessionID: session.id)))
+        case .syncTrafficBaselines(let baselines):
+            guard current else { return reply(stale) }
+            let newlyExceeded = session.traffic.syncBaselines(baselines)
+            session.abortExceededFlows(newlyExceeded)
+            reply(.ack)
         case .fetchConnections(let cursor, let limit):
             guard current else { return reply(stale) }
             let page = session.log.fetch(sinceCursor: cursor, maxEvents: min(500, max(0, limit)))
@@ -368,7 +388,7 @@ private struct FlowRecord: Sendable {
 
     func relayTCP(
         _ local: NEFlowByteStream, snapshot: RuntimeSnapshotStore.Snapshot,
-        identity: IdentityResolution, destination original: DestinationContext,
+        process: ProcessIdentity, destination original: DestinationContext,
         initialOutlet: Outlet, inspect: Bool
     ) async {
         let registry = session.registry
@@ -397,7 +417,7 @@ private struct FlowRecord: Sendable {
                     )
                     record.destinationSource = peek.source
                     let match = RuleMatcher.evaluate(
-                        snapshot: snapshot.routing, identity: identity, destination: destination
+                        snapshot: snapshot.routing, identity: .resolved(process), destination: destination
                     )
                     record.explanation = match.explanation
                     switch match.verdict {
@@ -433,6 +453,12 @@ private struct FlowRecord: Sendable {
                 ))
             case .proxy(let id):
                 guard let primary = snapshot.endpoints[id] else { throw ProxyFailureReason.missingProxyReference }
+                // Cover the handshake too. A trip on the primary must cancel a
+                // pending connect instead of allowing it to proceed to failover.
+                registry.setFlowRouting(info.id, proxyID: id, app: nil)
+                if session.traffic.isQuotaExceeded(proxyID: id) {
+                    throw ProxyFailureReason.proxyQuotaExceeded
+                }
                 guard let target = destination.preferredDialTarget, target.port != 0 else {
                     throw ProxyFailureReason.missingDialTarget
                 }
@@ -448,10 +474,21 @@ private struct FlowRecord: Sendable {
                     timeoutSeconds: backup == nil ? remaining : remaining / 2
                 )
                 upstream = connected.handshake.makeBufferedStream()
+                let actualProxyID = connected.usedFallback ? (backup?.id ?? id) : id
+                let app = AppTrafficAttribution.resolve(from: process)
+                registry.setFlowRouting(info.id, proxyID: actualProxyID, app: app)
                 if connected.usedFallback {
                     record.resolve(destination, label: connected.proxyName)
                     record.explanation += "，主代理连接失败，已切换至备用代理"
                 }
+                // Publish before rechecking so a concurrent trip either finds
+                // this flow in the registry or is observed here before relay.
+                if session.traffic.isQuotaExceeded(proxyID: actualProxyID)
+                    || (connected.usedFallback && session.traffic.isQuotaExceeded(proxyID: id)) {
+                    upstream.abort()
+                    throw ProxyFailureReason.proxyQuotaExceeded
+                }
+                session.traffic.recordFlowStart(proxyID: actualProxyID, app: app)
             }
             defer { upstream.abort() }
             try Task.checkCancellation()

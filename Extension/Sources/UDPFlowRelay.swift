@@ -26,6 +26,7 @@ final class UDPFlowRelay: Sendable {
     private let registry: FlowRegistry
     private let id: UUID
     private let state = Mutex(State())
+    private let socketQueue = DispatchQueue(label: "OpenProxy.udp")
 
     init(flow: NEAppProxyUDPFlow, registry: FlowRegistry, id: UUID) {
         handle = Handle(flow: flow)
@@ -141,7 +142,7 @@ final class UDPFlowRelay: Sendable {
                     break
                 }
             }
-            socket.start(queue: DispatchQueue(label: "OpenProxy.udp"))
+            socket.start(queue: socketQueue)
         }
     }
 
@@ -165,14 +166,17 @@ final class UDPFlowRelay: Sendable {
 
     private var socket: NWConnection? { state.withLock { $0.socket } }
 
+    // Both pumps publish on socketQueue so cumulative stats cannot arrive
+    // out of order. A quota trip can synchronously call back into finish().
     private func record(up: Int = 0, down: Int = 0) {
-        state.withLock {
-            guard $0.result == nil else { return }
-            $0.lastActivity = .now
-            $0.up &+= UInt64(up)
-            $0.down &+= UInt64(down)
-            registry.update(id, stats: RelayStats(bytesUp: $0.up, bytesDown: $0.down))
+        let stats = state.withLock { state -> RelayStats? in
+            guard state.result == nil else { return nil }
+            state.lastActivity = .now
+            state.up &+= UInt64(up)
+            state.down &+= UInt64(down)
+            return RelayStats(bytesUp: state.up, bytesDown: state.down)
         }
+        if let stats { registry.update(id, stats: stats) }
     }
 
     private func readLocal() {
@@ -221,8 +225,11 @@ final class UDPFlowRelay: Sendable {
                     if (error as? NEAppProxyFlowError)?.code == .datagramTooLarge { return readRemote() }
                     return finish(.failure(error))
                 }
-                record(down: packet.payload.count)
-                readRemote()
+                let count = packet.payload.count
+                socketQueue.async {
+                    self.record(down: count)
+                    self.readRemote()
+                }
             }
         }
     }

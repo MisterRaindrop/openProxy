@@ -8,6 +8,158 @@ public enum ProxyProtocol: String, Codable, Sendable, Equatable, Hashable, CaseI
     case httpConnect
 }
 
+/// Managed local SSH dynamic SOCKS5 tunnel (`ssh -N -D 127.0.0.1:<localPort> ...`).
+/// Stores only non-secret connection parameters and key file path; never stores private key material or passphrases.
+public struct SSHTunnelConfig: Codable, Sendable, Equatable, Hashable {
+    public var remoteHost: String
+    public var remotePort: UInt16
+    public var username: String
+    public var identityFilePath: String
+    public var serverAliveInterval: UInt16
+
+    public init(
+        remoteHost: String,
+        remotePort: UInt16 = 22,
+        username: String,
+        identityFilePath: String = "",
+        serverAliveInterval: UInt16 = 20
+    ) {
+        self.remoteHost = remoteHost
+        self.remotePort = remotePort
+        self.username = username
+        self.identityFilePath = identityFilePath
+        self.serverAliveInterval = serverAliveInterval
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case remoteHost, remotePort, username, identityFilePath, serverAliveInterval
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        remoteHost = try c.decode(String.self, forKey: .remoteHost)
+        remotePort = try c.decodeIfPresent(UInt16.self, forKey: .remotePort) ?? 22
+        username = try c.decode(String.self, forKey: .username)
+        identityFilePath = try c.decodeIfPresent(String.self, forKey: .identityFilePath) ?? ""
+        serverAliveInterval = try c.decodeIfPresent(UInt16.self, forKey: .serverAliveInterval) ?? 20
+    }
+
+    public var displayTarget: String {
+        let trimmedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHost = remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let userPrefix = trimmedUser.isEmpty ? "" : "\(trimmedUser)@"
+        return remotePort == 22 ? "\(userPrefix)\(trimmedHost)" : "\(userPrefix)\(trimmedHost):\(remotePort)"
+    }
+}
+
+public struct Hysteria2Config: Codable, Sendable, Equatable, Hashable {
+    public var serverHost: String
+    public var serverPort: UInt16
+    public var password: String
+    public var sni: String
+    public var insecureSkipVerify: Bool
+    public var upMbps: Int
+    public var downMbps: Int
+
+    public init(
+        serverHost: String,
+        serverPort: UInt16 = 443,
+        password: String = "",
+        sni: String = "",
+        insecureSkipVerify: Bool = true,
+        upMbps: Int = 50,
+        downMbps: Int = 200
+    ) {
+        self.serverHost = serverHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.serverPort = serverPort
+        self.password = password
+        self.sni = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.insecureSkipVerify = insecureSkipVerify
+        self.upMbps = max(1, min(upMbps, 10000))
+        self.downMbps = max(1, min(downMbps, 10000))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case serverHost, serverPort, password, sni, insecureSkipVerify, upMbps, downMbps
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            serverHost: c.decode(String.self, forKey: .serverHost),
+            serverPort: c.decodeIfPresent(UInt16.self, forKey: .serverPort) ?? 443,
+            password: c.decodeIfPresent(String.self, forKey: .password) ?? "",
+            sni: c.decodeIfPresent(String.self, forKey: .sni) ?? "",
+            insecureSkipVerify: c.decodeIfPresent(Bool.self, forKey: .insecureSkipVerify) ?? true,
+            upMbps: c.decodeIfPresent(Int.self, forKey: .upMbps) ?? 50,
+            downMbps: c.decodeIfPresent(Int.self, forKey: .downMbps) ?? 200
+        )
+    }
+
+    public var effectiveSNI: String {
+        let trimmed = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? serverHost : trimmed
+    }
+
+    public var displayTarget: String {
+        "\(serverHost):\(serverPort)"
+    }
+}
+
+public struct VLESSRealityConfig: Codable, Sendable, Equatable, Hashable {
+    public var serverHost: String
+    public var serverPort: UInt16
+    public var uuid: String
+    public var sni: String
+    public var publicKey: String
+    public var shortID: String
+    public var fingerprint: String
+    public var flow: String
+
+    public init(
+        serverHost: String,
+        serverPort: UInt16 = 443,
+        uuid: String = "",
+        sni: String = "www.microsoft.com",
+        publicKey: String = "",
+        shortID: String = "",
+        fingerprint: String = "chrome",
+        flow: String = "xtls-rprx-vision"
+    ) {
+        self.serverHost = serverHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.serverPort = serverPort
+        self.uuid = uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sni = sni.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.publicKey = publicKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.shortID = shortID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fp = fingerprint.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.fingerprint = fp.isEmpty ? "chrome" : fp
+        self.flow = flow.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case serverHost, serverPort, uuid, sni, publicKey, shortID, fingerprint, flow
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            serverHost: c.decode(String.self, forKey: .serverHost),
+            serverPort: c.decodeIfPresent(UInt16.self, forKey: .serverPort) ?? 443,
+            uuid: c.decodeIfPresent(String.self, forKey: .uuid) ?? "",
+            sni: c.decodeIfPresent(String.self, forKey: .sni) ?? "www.microsoft.com",
+            publicKey: c.decodeIfPresent(String.self, forKey: .publicKey) ?? "",
+            shortID: c.decodeIfPresent(String.self, forKey: .shortID) ?? "",
+            fingerprint: c.decodeIfPresent(String.self, forKey: .fingerprint) ?? "chrome",
+            flow: c.decodeIfPresent(String.self, forKey: .flow) ?? "xtls-rprx-vision"
+        )
+    }
+
+    public var displayTarget: String {
+        "\(serverHost):\(serverPort)"
+    }
+}
+
 public enum ProtocolPolicy: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
     /// Handle TCP flows only; UDP remains on the macOS default network path.
     case tcpOnly
@@ -25,6 +177,89 @@ public enum Outlet: Codable, Sendable, Equatable, Hashable {
     case reject
 }
 
+public enum TrafficQuotaDirection: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case total
+    case downloadOnly
+}
+
+public enum QuotaExceededAction: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case blockProxy
+    case blockAndStopSSH
+}
+
+public enum TrafficDisplayMode: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case both
+    case totalOnly
+    case splitOnly
+}
+
+public struct ProxyQuotaPolicy: Codable, Sendable, Equatable, Hashable {
+    public var isEnabled: Bool
+    public var monthlyLimitBytes: UInt64
+    public var direction: TrafficQuotaDirection
+    public var resetDayOfMonth: Int {
+        didSet { resetDayOfMonth = Self.clampedResetDay(resetDayOfMonth) }
+    }
+    public var warningThresholds: [Int]
+    public var exceededAction: QuotaExceededAction
+
+    public init(
+        isEnabled: Bool = false,
+        monthlyLimitBytes: UInt64 = 5_000_000_000,
+        direction: TrafficQuotaDirection = .total,
+        resetDayOfMonth: Int = 1,
+        warningThresholds: [Int] = [80, 95],
+        exceededAction: QuotaExceededAction = .blockAndStopSSH
+    ) {
+        self.isEnabled = isEnabled
+        self.monthlyLimitBytes = monthlyLimitBytes
+        self.direction = direction
+        self.resetDayOfMonth = Self.clampedResetDay(resetDayOfMonth)
+        self.warningThresholds = warningThresholds
+        self.exceededAction = exceededAction
+    }
+
+    private static func clampedResetDay(_ day: Int) -> Int {
+        min(28, max(1, day))
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case isEnabled, monthlyLimitBytes, direction, resetDayOfMonth, warningThresholds, exceededAction
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = Self()
+        try self.init(
+            isEnabled: c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? defaults.isEnabled,
+            monthlyLimitBytes: c.decodeIfPresent(UInt64.self, forKey: .monthlyLimitBytes) ?? defaults.monthlyLimitBytes,
+            direction: c.decodeIfPresent(TrafficQuotaDirection.self, forKey: .direction) ?? defaults.direction,
+            resetDayOfMonth: c.decodeIfPresent(Int.self, forKey: .resetDayOfMonth) ?? defaults.resetDayOfMonth,
+            warningThresholds: c.decodeIfPresent([Int].self, forKey: .warningThresholds) ?? defaults.warningThresholds,
+            exceededAction: c.decodeIfPresent(QuotaExceededAction.self, forKey: .exceededAction) ?? defaults.exceededAction
+        )
+    }
+
+    public func countedBytes(bytesUp: UInt64, bytesDown: UInt64) -> UInt64 {
+        switch direction {
+        case .total:
+            let (total, overflow) = bytesUp.addingReportingOverflow(bytesDown)
+            return overflow ? .max : total
+        case .downloadOnly:
+            return bytesDown
+        }
+    }
+
+    public func usageRatio(bytesUp: UInt64, bytesDown: UInt64) -> Double {
+        guard monthlyLimitBytes > 0 else { return 0 }
+        return Double(countedBytes(bytesUp: bytesUp, bytesDown: bytesDown)) / Double(monthlyLimitBytes)
+    }
+
+    public func isExceeded(bytesUp: UInt64, bytesDown: UInt64) -> Bool {
+        isEnabled && monthlyLimitBytes > 0 && countedBytes(bytesUp: bytesUp, bytesDown: bytesDown) >= monthlyLimitBytes
+    }
+}
+
 public struct ProxyEndpoint: Codable, Sendable, Equatable, Identifiable, Hashable {
     public let id: ProxyID
     public var name: String
@@ -39,6 +274,12 @@ public struct ProxyEndpoint: Codable, Sendable, Equatable, Identifiable, Hashabl
     public var allowPlaintextRemoteAuth: Bool
     /// Optional failover proxy tried only if the primary fails before any application bytes are transferred.
     public var fallbackProxyID: ProxyID?
+    /// Optional managed SSH dynamic SOCKS5 tunnel configuration.
+    /// When present, the host app supervises `/usr/bin/ssh -N -D 127.0.0.1:<port>` while the extension dials `127.0.0.1:<port>`.
+    public var sshTunnel: SSHTunnelConfig?
+    public var quotaPolicy: ProxyQuotaPolicy?
+    public var hysteria2: Hysteria2Config?
+    public var vlessReality: VLESSRealityConfig?
 
     public init(
         id: ProxyID = UUID(),
@@ -50,7 +291,11 @@ public struct ProxyEndpoint: Codable, Sendable, Equatable, Identifiable, Hashabl
         credentialKey: String? = nil,
         isDefault: Bool = true,
         allowPlaintextRemoteAuth: Bool = false,
-        fallbackProxyID: ProxyID? = nil
+        fallbackProxyID: ProxyID? = nil,
+        sshTunnel: SSHTunnelConfig? = nil,
+        quotaPolicy: ProxyQuotaPolicy? = nil,
+        hysteria2: Hysteria2Config? = nil,
+        vlessReality: VLESSRealityConfig? = nil
     ) {
         self.id = id
         self.name = name
@@ -62,10 +307,15 @@ public struct ProxyEndpoint: Codable, Sendable, Equatable, Identifiable, Hashabl
         self.isDefault = isDefault
         self.allowPlaintextRemoteAuth = allowPlaintextRemoteAuth
         self.fallbackProxyID = fallbackProxyID
+        self.sshTunnel = sshTunnel
+        self.quotaPolicy = quotaPolicy
+        self.hysteria2 = hysteria2
+        self.vlessReality = vlessReality
     }
 
     private enum CodingKeys: String, CodingKey {
-        case id, name, proto, host, port, username, credentialKey, isDefault, allowPlaintextRemoteAuth, fallbackProxyID
+        case id, name, proto, host, port, username, credentialKey, isDefault, allowPlaintextRemoteAuth
+        case fallbackProxyID, sshTunnel, quotaPolicy, hysteria2, vlessReality
     }
 
     public init(from decoder: Decoder) throws {
@@ -80,6 +330,31 @@ public struct ProxyEndpoint: Codable, Sendable, Equatable, Identifiable, Hashabl
         isDefault = try c.decodeIfPresent(Bool.self, forKey: .isDefault) ?? false
         allowPlaintextRemoteAuth = try c.decodeIfPresent(Bool.self, forKey: .allowPlaintextRemoteAuth) ?? false
         fallbackProxyID = try c.decodeIfPresent(ProxyID.self, forKey: .fallbackProxyID)
+        sshTunnel = try c.decodeIfPresent(SSHTunnelConfig.self, forKey: .sshTunnel)
+        quotaPolicy = try c.decodeIfPresent(ProxyQuotaPolicy.self, forKey: .quotaPolicy)
+        hysteria2 = try c.decodeIfPresent(Hysteria2Config.self, forKey: .hysteria2)
+        vlessReality = try c.decodeIfPresent(VLESSRealityConfig.self, forKey: .vlessReality)
+    }
+
+    public var isSSHTunnel: Bool {
+        sshTunnel != nil
+    }
+
+    public var isHysteria2: Bool { hysteria2 != nil }
+    public var isVLESSReality: Bool { vlessReality != nil }
+    public var isSingBoxTunnel: Bool { hysteria2 != nil || vlessReality != nil }
+    public var isManagedTunnel: Bool { isSSHTunnel || isSingBoxTunnel }
+
+    public var managedRemoteHost: String? {
+        sshTunnel?.remoteHost ?? hysteria2?.serverHost ?? vlessReality?.serverHost
+    }
+
+    public var managedRemotePort: UInt16? {
+        sshTunnel?.remotePort ?? hysteria2?.serverPort ?? vlessReality?.serverPort
+    }
+
+    public var managedDisplayTarget: String? {
+        sshTunnel?.displayTarget ?? hysteria2?.displayTarget ?? vlessReality?.displayTarget
     }
 
     public var requiresAuth: Bool {
@@ -287,7 +562,8 @@ public struct DryRunResult: Codable, Sendable, Equatable {
     }
 }
 
-/// Non-secret configuration persisted to `providerConfiguration` and pushed atomically via IPC.
+/// Routing configuration pushed atomically via IPC. Managed sing-box configurations can
+/// contain credentials, so use `ConfigCodec.exportSanitizedJSON(_:)` for shared exports.
 public struct RoutingConfig: Codable, Sendable, Equatable {
     public static let currentSchemaVersion = 1
 

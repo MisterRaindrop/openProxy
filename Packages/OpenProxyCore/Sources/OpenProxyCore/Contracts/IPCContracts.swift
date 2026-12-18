@@ -43,6 +43,10 @@ public enum IPCRequest: Codable, Sendable, Equatable {
     case applyConfig(config: RoutingConfig, credentials: [CredentialUpdatePayload], credentialEpoch: UInt64)
     /// Cursor-based bounded fetch of active flows (from FlowRegistry) + recent events (from RingBuffer).
     case fetchConnections(sinceCursor: UInt64, maxEvents: Int)
+    /// Cumulative per-proxy and per-app counters for the current provider session.
+    case fetchTrafficUsage
+    /// Synchronizes billing-period totals and quota bypasses from the app.
+    case syncTrafficBaselines([ProxyTrafficBaseline])
     /// Executes TCP proxy connectivity probe from inside the Extension's outbound context.
     case probeProxy(endpoint: ProxyEndpoint, credentials: CredentialUpdatePayload?, testHost: String, testPort: UInt16)
     /// Clears historical ring buffer events (does not disturb active flows).
@@ -200,6 +204,105 @@ public struct ConnectionSnapshot: Codable, Sendable, Equatable {
     }
 }
 
+public struct AppTrafficRecord: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public var id: String
+    public var displayName: String
+    public var bundlePath: String?
+    public var processPath: String?
+    public var bytesUp: UInt64
+    public var bytesDown: UInt64
+    public var flowCount: UInt64
+    public var lastSeenAt: Date
+
+    public init(
+        id: String,
+        displayName: String,
+        bundlePath: String? = nil,
+        processPath: String? = nil,
+        bytesUp: UInt64 = 0,
+        bytesDown: UInt64 = 0,
+        flowCount: UInt64 = 0,
+        lastSeenAt: Date = Date()
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.bundlePath = bundlePath
+        self.processPath = processPath
+        self.bytesUp = bytesUp
+        self.bytesDown = bytesDown
+        self.flowCount = flowCount
+        self.lastSeenAt = lastSeenAt
+    }
+
+    public var totalBytes: UInt64 { bytesUp &+ bytesDown }
+}
+
+public struct ProxyTrafficBaseline: Codable, Sendable, Equatable, Hashable {
+    public var proxyID: ProxyID
+    public var periodKey: String
+    public var bytesUp: UInt64
+    public var bytesDown: UInt64
+    public var flowCount: UInt64
+    public var isQuotaBypassed: Bool
+
+    public init(
+        proxyID: ProxyID,
+        periodKey: String,
+        bytesUp: UInt64 = 0,
+        bytesDown: UInt64 = 0,
+        flowCount: UInt64 = 0,
+        isQuotaBypassed: Bool = false
+    ) {
+        self.proxyID = proxyID
+        self.periodKey = periodKey
+        self.bytesUp = bytesUp
+        self.bytesDown = bytesDown
+        self.flowCount = flowCount
+        self.isQuotaBypassed = isQuotaBypassed
+    }
+}
+
+public struct ProxySessionTraffic: Codable, Sendable, Equatable {
+    public var proxyID: ProxyID
+    public var bytesUp: UInt64
+    public var bytesDown: UInt64
+    public var flowCount: UInt64
+    public var apps: [AppTrafficRecord]
+    public var isQuotaExceeded: Bool
+
+    public init(
+        proxyID: ProxyID,
+        bytesUp: UInt64 = 0,
+        bytesDown: UInt64 = 0,
+        flowCount: UInt64 = 0,
+        apps: [AppTrafficRecord] = [],
+        isQuotaExceeded: Bool = false
+    ) {
+        self.proxyID = proxyID
+        self.bytesUp = bytesUp
+        self.bytesDown = bytesDown
+        self.flowCount = flowCount
+        self.apps = apps
+        self.isQuotaExceeded = isQuotaExceeded
+    }
+}
+
+public struct TrafficUsageSnapshot: Codable, Sendable, Equatable {
+    public var sessionID: UUID
+    public var proxies: [ProxySessionTraffic]
+    public var capturedAt: Date
+
+    public init(
+        sessionID: UUID,
+        proxies: [ProxySessionTraffic] = [],
+        capturedAt: Date = Date()
+    ) {
+        self.sessionID = sessionID
+        self.proxies = proxies
+        self.capturedAt = capturedAt
+    }
+}
+
 public enum ProbeExecutorSource: String, Codable, Sendable, Equatable {
     case appProcess
     case systemExtension
@@ -258,6 +361,7 @@ public enum IPCResponse: Codable, Sendable, Equatable {
     case health(ProviderHealthInfo)
     case applyResult(ApplyResult)
     case connections(ConnectionSnapshot)
+    case trafficUsage(TrafficUsageSnapshot)
     case probeReport(ProbeReport)
     case ack
     case error(String)

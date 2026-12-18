@@ -22,6 +22,10 @@ public struct MenuBarPopoverView: View {
                 awaitingProxyBanner
             }
 
+            if !highlightedQuotaProxies.isEmpty {
+                quotaHighlightSection
+            }
+
             Divider()
 
             quickAppsSection
@@ -211,6 +215,65 @@ public struct MenuBarPopoverView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(viewModel.tunnelState.statusTone.foregroundColor.opacity(0.35), lineWidth: 1)
         )
+    }
+
+    // MARK: - Quota Warning / Exceeded Highlights
+
+    private var highlightedQuotaProxies: [(proxy: ProxyEndpoint, counted: UInt64, limit: UInt64, ratio: Double, tone: StatusTone, exceeded: Bool)] {
+        viewModel.config.proxies.compactMap { proxy in
+            guard let progress = viewModel.trafficQuotaProgress(for: proxy) else { return nil }
+            let exceeded = viewModel.isProxyQuotaExceeded(proxy)
+            guard exceeded || progress.ratio >= 0.8 else { return nil }
+            return (proxy, progress.countedBytes, progress.limitBytes, progress.ratio, progress.tone, exceeded)
+        }
+    }
+
+    private var quotaHighlightSection: some View {
+        VStack(spacing: 6) {
+            ForEach(highlightedQuotaProxies, id: \.proxy.id) { item in
+                let summary = viewModel.trafficSummary(for: item.proxy)
+                let pct = min(100, Int((item.ratio * 100).rounded()))
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack(spacing: 6) {
+                        StatusDot(tone: item.tone, size: 7)
+                        Text(item.proxy.name)
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .lineLimit(1)
+                        Spacer()
+                        StatusPill(
+                            item.exceeded
+                                ? L10n.t("已熔断 \(pct)%", "Blocked \(pct)%")
+                                : L10n.t("预警 \(pct)%", "Warn \(pct)%"),
+                            tone: item.tone,
+                            compact: true
+                        )
+                    }
+
+                    Text(verbatim: "\(FormatHelpers.decimalByteString(item.counted)) / \(FormatHelpers.decimalByteString(item.limit)) · ↑\(FormatHelpers.decimalByteString(summary.bytesUp)) ↓\(FormatHelpers.decimalByteString(summary.bytesDown))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule(style: .continuous)
+                                .fill(Color.primary.opacity(0.08))
+                            Capsule(style: .continuous)
+                                .fill(item.tone.foregroundColor)
+                                .frame(width: max(4, geo.size.width * min(1.0, item.ratio)))
+                        }
+                    }
+                    .frame(height: 5)
+                }
+                .padding(8)
+                .background(item.tone.backgroundColor.opacity(0.55))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .onTapGesture {
+                    viewModel.selectedSection = .proxies
+                    bringMainWindowToFront()
+                }
+            }
+        }
     }
 
     // MARK: - Quick App Toggles

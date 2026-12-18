@@ -129,6 +129,16 @@ public protocol ConnectionObserving: Sendable {
     func clearHistory() async throws
 }
 
+public protocol TrafficObserving: Sendable {
+    func fetchTrafficUsage() async throws -> TrafficUsageSnapshot
+    func syncTrafficBaselines(_ baselines: [ProxyTrafficBaseline]) async throws
+}
+
+public protocol TrafficLedgerStoring: Sendable {
+    func loadLedger() async throws -> TrafficLedger
+    func saveLedger(_ ledger: TrafficLedger) async throws
+}
+
 public protocol ConfigEditing: Sendable {
     func loadConfig() async throws -> RoutingConfig
     func saveConfig(_ config: RoutingConfig) async throws -> RoutingConfig
@@ -137,4 +147,50 @@ public protocol ConfigEditing: Sendable {
 public protocol LaunchAtLoginControlling: Sendable {
     var isEnabled: Bool { get }
     func setEnabled(_ enabled: Bool) throws
+}
+
+public enum SSHTunnelState: Sendable, Equatable {
+    case stopped
+    case connecting
+    case connected(pid: Int32, localPort: UInt16)
+    case reconnecting(attempt: Int, lastError: String?)
+    case failed(String)
+
+    public var isActive: Bool {
+        switch self {
+        case .connecting, .connected, .reconnecting:
+            return true
+        case .stopped, .failed:
+            return false
+        }
+    }
+
+    public var isConnected: Bool {
+        if case .connected = self { return true }
+        return false
+    }
+}
+
+public protocol SSHTunnelManaging: Sendable {
+    func currentStates() async -> [ProxyID: SSHTunnelState]
+    func stateStream() async -> AsyncStream<[ProxyID: SSHTunnelState]>
+    func reconcile(activeProxies: [ProxyEndpoint]) async
+    func ensureConnected(_ proxy: ProxyEndpoint) async -> SSHTunnelState
+    func restart(_ proxy: ProxyEndpoint) async
+    func stop(proxyID: ProxyID) async
+    func stopAll() async
+    nonisolated func terminateAllSynchronously()
+}
+
+public protocol SingBoxTunnelManaging: Sendable {
+    func state(for proxyID: ProxyID) async -> SSHTunnelState
+    func allStates() async -> [ProxyID: SSHTunnelState]
+    func stateStream() async -> AsyncStream<[ProxyID: SSHTunnelState]>
+    func reconcile(activeProxies: [ProxyEndpoint]) async
+    func ensureConnected(_ proxy: ProxyEndpoint) async -> SSHTunnelState
+    func restart(_ proxy: ProxyEndpoint) async -> SSHTunnelState
+    func stop(proxyID: ProxyID) async
+    func stopAll() async
+    func terminateAllSynchronously()
+    func resolvedBinaryPath() async -> String?
 }

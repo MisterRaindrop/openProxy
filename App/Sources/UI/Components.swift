@@ -51,6 +51,21 @@ public enum FormatHelpers {
         ByteCountFormatter.string(fromByteCount: Int64(min(bytes, UInt64(Int64.max))), countStyle: .binary)
     }
 
+    /// Formats traffic quota / usage bytes in decimal units (B / KB / MB / GB) matching cloud provider billing.
+    public static func decimalByteString(_ bytes: UInt64) -> String {
+        let value = Double(bytes)
+        if value >= 1_000_000_000 {
+            return String(format: "%.2f GB", value / 1_000_000_000)
+        } else if value >= 1_000_000 {
+            let mb = value / 1_000_000
+            return mb >= 100 ? String(format: "%.0f MB", mb) : String(format: "%.2f MB", mb)
+        } else if value >= 1_000 {
+            return String(format: "%.1f KB", value / 1_000)
+        } else {
+            return "\(bytes) B"
+        }
+    }
+
     @MainActor
     public static func redactPath(_ path: String?) -> String {
         guard let path, !path.isEmpty else { return L10n.t("未知", "Unknown") }

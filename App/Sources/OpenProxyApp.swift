@@ -5,12 +5,16 @@ import SwiftUI
 @MainActor
 public final class OpenProxyAppDelegate: NSObject, NSApplicationDelegate {
     fileprivate var tunnelController: (any TunnelControlling)?
+    fileprivate var sshTunnelManager: (any SSHTunnelManaging)?
+    fileprivate var singBoxTunnels: (any SingBoxTunnelManaging)?
     fileprivate weak var viewModel: AppViewModel?
     private var hasStoppedTunnel = false
     private var isStoppingTunnel = false
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !hasStoppedTunnel, let tunnel = tunnelController else {
+            sshTunnelManager?.terminateAllSynchronously()
+            singBoxTunnels?.terminateAllSynchronously()
             return .terminateNow
         }
         guard !isStoppingTunnel else {
@@ -18,8 +22,13 @@ public final class OpenProxyAppDelegate: NSObject, NSApplicationDelegate {
         }
         isStoppingTunnel = true
         viewModel?.stopObserving()
+        let sshManager = sshTunnelManager
+        let singBoxManager = singBoxTunnels
 
-        Task { @MainActor [weak self] in
+        Task { @MainActor [weak self, viewModel] in
+            await viewModel?.refreshTrafficUsageNow()
+            await sshManager?.stopAll()
+            await singBoxManager?.stopAll()
             await Self.stopTunnelWithTimeout(tunnel, timeoutNanoseconds: 1_500_000_000)
             self?.hasStoppedTunnel = true
             self?.isStoppingTunnel = false
@@ -30,6 +39,8 @@ public final class OpenProxyAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         viewModel?.stopObserving()
+        sshTunnelManager?.terminateAllSynchronously()
+        singBoxTunnels?.terminateAllSynchronously()
         guard !hasStoppedTunnel, let tunnel = tunnelController else {
             return
         }
@@ -76,6 +87,7 @@ public struct OpenProxyApp: App {
     @State private var viewModel: AppViewModel
     @State private var languageManager = LanguageManager.shared
     private let tunnelController: any TunnelControlling
+    private let sshTunnelManager: any SSHTunnelManaging
 
     public init() {
         let isPreviewFake: Bool
@@ -92,6 +104,10 @@ public struct OpenProxyApp: App {
         let connections: any ConnectionObserving
         let configEditor: any ConfigEditing
         let launchAtLogin: any LaunchAtLoginControlling
+        let sshTunnels: any SSHTunnelManaging
+        let singBoxTunnels: any SingBoxTunnelManaging
+        let trafficObserver: any TrafficObserving
+        let trafficLedgerStore: any TrafficLedgerStoring
 
         #if DEBUG
         if isPreviewFake {
@@ -102,6 +118,10 @@ public struct OpenProxyApp: App {
             connections = FakeConnectionObserver()
             configEditor = FakeConfigEditor()
             launchAtLogin = FakeLaunchAtLoginController()
+            sshTunnels = FakeSSHTunnelManager()
+            singBoxTunnels = FakeSingBoxTunnelManager()
+            trafficObserver = FakeTrafficObserver()
+            trafficLedgerStore = FakeTrafficLedgerStore()
         } else {
             let live = LiveServiceFactory.make()
             tunnel = live.tunnel
@@ -111,6 +131,10 @@ public struct OpenProxyApp: App {
             connections = live.connections
             configEditor = live.config
             launchAtLogin = live.launchAtLogin
+            sshTunnels = live.sshTunnels
+            singBoxTunnels = live.singBoxTunnels
+            trafficObserver = live.trafficObserver
+            trafficLedgerStore = live.trafficLedger
         }
         #else
         _ = isPreviewFake
@@ -122,9 +146,14 @@ public struct OpenProxyApp: App {
         connections = live.connections
         configEditor = live.config
         launchAtLogin = live.launchAtLogin
+        sshTunnels = live.sshTunnels
+        singBoxTunnels = live.singBoxTunnels
+        trafficObserver = live.trafficObserver
+        trafficLedgerStore = live.trafficLedger
         #endif
 
         self.tunnelController = tunnel
+        self.sshTunnelManager = sshTunnels
         let vm = AppViewModel(
             tunnel: tunnel,
             credentials: credentials,
@@ -133,9 +162,14 @@ public struct OpenProxyApp: App {
             connections: connections,
             configEditor: configEditor,
             launchAtLogin: launchAtLogin,
+            sshTunnels: sshTunnels,
+            singBoxTunnels: singBoxTunnels,
+            trafficObserver: trafficObserver,
+            trafficLedgerStore: trafficLedgerStore,
             isPreviewFakeMode: isPreviewFake
         )
         _viewModel = State(initialValue: vm)
+        appDelegate.singBoxTunnels = singBoxTunnels
     }
 
     public var body: some Scene {
@@ -144,6 +178,7 @@ public struct OpenProxyApp: App {
                 .environment(\.locale, languageManager.locale)
                 .task {
                     appDelegate.tunnelController = tunnelController
+                    appDelegate.sshTunnelManager = sshTunnelManager
                     appDelegate.viewModel = viewModel
                     await viewModel.start()
                 }
@@ -156,6 +191,7 @@ public struct OpenProxyApp: App {
                 .environment(\.locale, languageManager.locale)
                 .task {
                     appDelegate.tunnelController = tunnelController
+                    appDelegate.sshTunnelManager = sshTunnelManager
                     appDelegate.viewModel = viewModel
                     await viewModel.start()
                 }

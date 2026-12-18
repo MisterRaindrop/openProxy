@@ -2,12 +2,87 @@ import AppKit
 import OpenProxyCore
 import SwiftUI
 
+public enum MenuBarPreferences {
+    public static let keepInMenuBarKey = "openproxy.keepInMenuBarOnClose"
+
+    public static var keepInMenuBarOnClose: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: keepInMenuBarKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: keepInMenuBarKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: keepInMenuBarKey)
+        }
+    }
+}
+
 @MainActor
 public final class OpenProxyAppDelegate: NSObject, NSApplicationDelegate {
     fileprivate var tunnelController: (any TunnelControlling)?
     fileprivate weak var viewModel: AppViewModel?
+    fileprivate var reopenMainWindow: (@MainActor () -> Void)?
     private var hasStoppedTunnel = false
     private var isStoppingTunnel = false
+    private var windowCloseObserver: NSObjectProtocol?
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        windowCloseObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.willCloseNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let closedWindow = note.object as? NSWindow else { return }
+            MainActor.assumeIsolated {
+                self?.handleWindowWillClose(closedWindow)
+            }
+        }
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        !MenuBarPreferences.keepInMenuBarOnClose
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            NSApp.setActivationPolicy(.regular)
+            reopenMainWindow?()
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where window.level == .normal && window.canBecomeMain {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
+        return true
+    }
+
+    private func handleWindowWillClose(_ closedWindow: NSWindow) {
+        guard MenuBarPreferences.keepInMenuBarOnClose,
+              !isStoppingTunnel,
+              !hasStoppedTunnel,
+              closedWindow.level == .normal,
+              closedWindow.canBecomeMain else {
+            return
+        }
+        // Defer one runloop tick so the closing window is no longer visible.
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  MenuBarPreferences.keepInMenuBarOnClose,
+                  !self.isStoppingTunnel,
+                  !self.hasStoppedTunnel else {
+                return
+            }
+            let hasOtherMainWindow = NSApp.windows.contains { window in
+                window !== closedWindow && window.isVisible && window.level == .normal && window.canBecomeMain
+            }
+            if !hasOtherMainWindow {
+                NSApp.setActivationPolicy(.accessory)
+            }
+        }
+    }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !hasStoppedTunnel, let tunnel = tunnelController else {
@@ -140,13 +215,12 @@ public struct OpenProxyApp: App {
 
     public var body: some Scene {
         Window("OpenProxy", id: "main") {
-            OpenProxyRootView(viewModel: viewModel)
-                .environment(\.locale, languageManager.locale)
-                .task {
-                    appDelegate.tunnelController = tunnelController
-                    appDelegate.viewModel = viewModel
-                    await viewModel.start()
-                }
+            MainWindowHost(
+                viewModel: viewModel,
+                appDelegate: appDelegate,
+                tunnelController: tunnelController
+            )
+            .environment(\.locale, languageManager.locale)
         }
         .defaultSize(width: 1020, height: 660)
         .windowResizability(.contentMinSize)
@@ -193,5 +267,31 @@ public struct OpenProxyApp: App {
         case .notInstalled, .stopped:
             return "network.slash"
         }
+    }
+}
+
+private struct MainWindowHost: View {
+    let viewModel: AppViewModel
+    let appDelegate: OpenProxyAppDelegate
+    let tunnelController: any TunnelControlling
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        OpenProxyRootView(viewModel: viewModel)
+            .onAppear {
+                appDelegate.tunnelController = tunnelController
+                appDelegate.viewModel = viewModel
+                appDelegate.reopenMainWindow = { [openWindow] in
+                    openWindow(id: "main")
+                }
+                if NSApp.activationPolicy() != .regular {
+                    NSApp.setActivationPolicy(.regular)
+                }
+            }
+            .task {
+                appDelegate.tunnelController = tunnelController
+                appDelegate.viewModel = viewModel
+                await viewModel.start()
+            }
     }
 }

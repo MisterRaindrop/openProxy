@@ -250,6 +250,22 @@ public struct SettingsView: View {
                 Divider().padding(.leading, 14)
 
                 bypassToggleRow(
+                    title: L10n.t("关闭主窗口时驻留顶部状态栏", "Keep Running in Menu Bar on Close"),
+                    description: L10n.t(
+                        "点击红叉关闭窗口或按 ⌘W 时仅隐藏窗口并隐藏 Dock 图标，保持透明代理在顶部菜单栏运行；需要完全退出请点击菜单栏中的「退出」或按 ⌘Q",
+                        "Closing the window hides it and removes the Dock icon while keeping the proxy active in the Menu Bar. Use Quit in the Menu Bar or ⌘Q to stop and exit."
+                    ),
+                    isOn: Binding(
+                        get: { viewModel.keepInMenuBarOnClose },
+                        set: { enabled in
+                            viewModel.setKeepInMenuBarOnClose(enabled)
+                        }
+                    )
+                )
+
+                Divider().padding(.leading, 14)
+
+                bypassToggleRow(
                     title: L10n.t("登录时自动启动 OpenProxy", "Launch OpenProxy at Login"),
                     description: L10n.t(
                         "通过 macOS 系统登录项（SMAppService）在用户登录后自动启动主应用并恢复透明代理状态",

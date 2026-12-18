@@ -311,7 +311,14 @@ public struct MenuBarPopoverView: View {
     }
 
     private func bringMainWindowToFront() {
+        NSApp.setActivationPolicy(.regular)
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            for window in NSApp.windows where window.level == .normal && window.canBecomeMain {
+                window.makeKeyAndOrderFront(nil)
+            }
+        }
     }
 }

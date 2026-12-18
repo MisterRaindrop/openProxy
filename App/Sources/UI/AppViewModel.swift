@@ -182,6 +182,7 @@ public final class AppViewModel {
     public var healthInfo: ProviderHealthInfo?
     public var isSyncingConfig: Bool = false
     public var isLaunchAtLoginEnabled: Bool = false
+    public var keepInMenuBarOnClose: Bool = MenuBarPreferences.keepInMenuBarOnClose
 
     // MARK: - Apps State
 
@@ -1629,6 +1630,16 @@ public final class AppViewModel {
     }
 
     // MARK: - Settings, Launch at Login, JSON Import/Export & Extension
+
+    public func setKeepInMenuBarOnClose(_ enabled: Bool) {
+        keepInMenuBarOnClose = enabled
+        MenuBarPreferences.keepInMenuBarOnClose = enabled
+        showToast(
+            enabled
+                ? L10n.t("关闭窗口时将驻留在顶部菜单栏", "Closing the window will keep OpenProxy in the Menu Bar")
+                : L10n.t("关闭最后一个窗口时将退出 OpenProxy", "Closing the last window will quit OpenProxy")
+        )
+    }
 
     public func setLaunchAtLogin(_ enabled: Bool) {
         do {

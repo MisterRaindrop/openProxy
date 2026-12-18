@@ -313,45 +313,6 @@ public struct SettingsView: View {
                     }
                 }
                 .padding(14)
-
-                Divider()
-
-                // Prominent Emergency Stop Row
-                HStack(alignment: .center, spacing: 14) {
-                    Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(Color(nsColor: .systemRed))
-                        .frame(width: 30, height: 30)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color(nsColor: .systemRed).opacity(0.12))
-                        )
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.t("紧急停用（立即恢复系统默认路径）", "Emergency Stop (Restore System Default Immediately)"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .systemRed))
-                        Text(L10n.t(
-                            "不依赖系统扩展响应。遇到网络卡顿、代理故障或扩展无响应时，一键停止透明代理会话并恢复 macOS 原有网络。",
-                            "Does not wait for extension responsiveness. Immediately tears down the transparent proxy session and restores macOS networking."
-                        ))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer(minLength: 12)
-
-                    Button(role: .destructive) {
-                        Task { await viewModel.emergencyStop() }
-                    } label: {
-                        Label(L10n.t("紧急停用", "Emergency Stop"), systemImage: "bolt.slash.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(nsColor: .systemRed))
-                    .controlSize(.regular)
-                }
-                .padding(14)
-                .background(Color(nsColor: .systemRed).opacity(0.045))
             }
         }
     }
@@ -414,6 +375,22 @@ public struct SettingsView: View {
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
+
+                Divider().padding(.leading, 14)
+
+                bypassToggleRow(
+                    title: L10n.t("关闭主窗口时驻留顶部状态栏", "Keep Running in Menu Bar on Close"),
+                    description: L10n.t(
+                        "点击红叉关闭窗口或按 ⌘W 时仅隐藏窗口并隐藏 Dock 图标，保持透明代理在顶部菜单栏运行；需要完全退出请点击菜单栏中的「退出」或按 ⌘Q",
+                        "Closing the window hides it and removes the Dock icon while keeping the proxy active in the Menu Bar. Use Quit in the Menu Bar or ⌘Q to stop and exit."
+                    ),
+                    isOn: Binding(
+                        get: { viewModel.keepInMenuBarOnClose },
+                        set: { enabled in
+                            viewModel.setKeepInMenuBarOnClose(enabled)
+                        }
+                    )
+                )
 
                 Divider().padding(.leading, 14)
 

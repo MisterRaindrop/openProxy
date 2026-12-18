@@ -1,0 +1,317 @@
+import AppKit
+import OpenProxyCore
+import SwiftUI
+
+public struct MenuBarPopoverView: View {
+    @Bindable public var viewModel: AppViewModel
+    @Environment(\.openWindow) private var openWindow
+
+    public init(viewModel: AppViewModel) {
+        self.viewModel = viewModel
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            headerSection
+
+            profileQuickBar
+
+            if viewModel.tunnelState.isCriticalAlert {
+                criticalAlertBanner
+            } else if viewModel.isAwaitingAppProxyAssignment {
+                awaitingProxyBanner
+            }
+
+            Divider()
+
+            quickAppsSection
+
+            Divider()
+
+            footerSection
+        }
+        .padding(12)
+        .frame(width: 332)
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    StatusDot(
+                        tone: viewModel.effectiveStatusTone,
+                        size: 8,
+                        isPulsing: viewModel.effectiveStatusIsPulsing
+                    )
+                    Text("OpenProxy · \(viewModel.effectiveStatusLabel)")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(viewModel.isAwaitingAppProxyAssignment ? Color(nsColor: .systemOrange) : .primary)
+                        .lineLimit(1)
+                }
+                Text(L10n.t(
+                    "\(viewModel.enabledProxiedAppCount) 个应用 · \(viewModel.config.domainRules.filter(\.isEnabled).count) 条规则 · 默认：\(viewModel.defaultProxyDisplayName)",
+                    "\(viewModel.enabledProxiedAppCount) apps · \(viewModel.config.domainRules.filter(\.isEnabled).count) rules · Default: \(viewModel.defaultProxyDisplayName)"
+                ))
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer()
+
+            Toggle(
+                "",
+                isOn: Binding(
+                    get: { viewModel.config.isMasterEnabled },
+                    set: { enabled in
+                        Task { await viewModel.setMasterEnabled(enabled) }
+                    }
+                )
+            )
+            .toggleStyle(.switch)
+            .controlSize(.small)
+            .labelsHidden()
+        }
+    }
+
+    // MARK: - Profile Switcher Row
+
+    private var profileQuickBar: some View {
+        HStack(spacing: 8) {
+            Label(L10n.t("场景", "Profile"), systemImage: "square.stack.3d.up")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Menu {
+                if viewModel.config.profiles.isEmpty {
+                    Button {
+                        Task { await viewModel.createPresetProfilesIfNeeded() }
+                    } label: {
+                        Label(L10n.t("创建预设场景（办公 / 家里 / 出差）", "Create Presets (Office / Home / Travel)"), systemImage: "sparkles")
+                    }
+                } else {
+                    ForEach(viewModel.config.profiles) { profile in
+                        Button {
+                            Task { await viewModel.switchProfile(to: profile.id) }
+                        } label: {
+                            HStack {
+                                if profile.id == viewModel.config.activeProfileID {
+                                    Image(systemName: "checkmark")
+                                }
+                                Text(profile.name)
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+
+                Button {
+                    if let active = viewModel.activeProfile {
+                        viewModel.profileSheetMode = .edit(active)
+                    } else {
+                        viewModel.profileSheetMode = .add
+                    }
+                    bringMainWindowToFront()
+                } label: {
+                    Label(L10n.t("管理场景与 Wi-Fi SSID…", "Manage Profiles & Wi-Fi SSID…"), systemImage: "slider.horizontal.3")
+                }
+            } label: {
+                HStack(spacing: 4) {
+                    Text(viewModel.activeProfile?.name ?? L10n.t("默认场景", "Default Profile"))
+                        .font(.system(size: 11.5, weight: .medium))
+                    if let ssids = viewModel.activeProfile?.ssidTriggers, !ssids.isEmpty {
+                        Image(systemName: "wifi")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(Color.accentColor)
+                    }
+                    Image(systemName: "chevron.up.chevron.down")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Color.primary.opacity(0.05))
+                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color.primary.opacity(0.03))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    // MARK: - Awaiting Proxy Assignment Hint
+
+    private var awaitingProxyBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle.fill")
+                .font(.system(size: 12))
+                .foregroundStyle(Color(nsColor: .systemOrange))
+            Text(
+                viewModel.config.proxies.isEmpty
+                    ? L10n.t("请先添加上游代理以启动透明代理。", "Add an upstream proxy first to start transparent proxying.")
+                    : L10n.t("请为至少一个应用或规则指定代理出口。", "Assign a proxy outlet to at least one app or rule.")
+            )
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            Spacer()
+            Button(L10n.t("去设置", "Configure")) {
+                viewModel.selectedSection = viewModel.config.proxies.isEmpty ? .proxies : .apps
+                bringMainWindowToFront()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        .padding(8)
+        .background(Color(nsColor: .systemOrange).opacity(0.11))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    // MARK: - Strong State Anomaly Alert
+
+    private var criticalAlertBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 12, weight: .bold))
+                    .foregroundStyle(viewModel.tunnelState.statusTone.foregroundColor)
+                Text(viewModel.tunnelState.localizedShortLabel)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(viewModel.tunnelState.statusTone.foregroundColor)
+            }
+
+            Text(viewModel.tunnelState.detailedDescription)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            Button(L10n.t("打开主窗口处理", "Open Main Window")) {
+                if case .missingCredentials = viewModel.tunnelState {
+                    viewModel.selectedSection = .proxies
+                } else {
+                    viewModel.selectedSection = .settings
+                }
+                bringMainWindowToFront()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+        }
+        .padding(9)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(viewModel.tunnelState.statusTone.backgroundColor)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(viewModel.tunnelState.statusTone.foregroundColor.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Quick App Toggles
+
+    private var quickAppsSection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(L10n.t("应用快捷开关", "Quick App Toggles"))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                Spacer()
+                Text(viewModel.config.hasAnyEnabledUDPRule ? L10n.t("TCP + 按需 UDP", "TCP + On-Demand UDP") : L10n.t("仅 TCP", "TCP Only"))
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.tertiary)
+            }
+
+            if viewModel.config.appRules.isEmpty {
+                Text(L10n.t(
+                    "暂未添加应用，可打开主窗口直接拖入 .app 图标或添加 CLI 二进制。",
+                    "No apps added yet. Open the main window to drop .app bundles or add CLI binaries."
+                ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .padding(.vertical, 8)
+            } else {
+                VStack(spacing: 3) {
+                    ForEach(viewModel.config.appRules.prefix(6)) { rule in
+                        HStack(spacing: 8) {
+                            AppIconView(filePath: rule.iconLookupPath, fallbackLabel: rule.displayName, size: 22)
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(rule.displayName)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Text(viewModel.outletLabel(for: rule.outlet))
+                                    Text("·")
+                                    Text(rule.protocolPolicy.shortBadgeLabel)
+                                }
+                                .font(.system(size: 10))
+                                .foregroundStyle(.tertiary)
+                                .lineLimit(1)
+                            }
+
+                            Spacer()
+
+                            Toggle(
+                                "",
+                                isOn: Binding(
+                                    get: { rule.isEnabled },
+                                    set: { enabled in
+                                        Task { await viewModel.setRuleEnabled(rule.id, enabled: enabled) }
+                                    }
+                                )
+                            )
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                            .labelsHidden()
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(0.025))
+                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Footer Actions
+
+    private var footerSection: some View {
+        HStack(spacing: 8) {
+            Button(role: .destructive) {
+                Task { await viewModel.emergencyStop() }
+            } label: {
+                Label(L10n.t("紧急停用", "Emergency Stop"), systemImage: "bolt.slash")
+            }
+            .buttonStyle(.bordered)
+            .tint(Color(nsColor: .systemRed))
+            .controlSize(.small)
+
+            Spacer()
+
+            Button(L10n.t("打开主窗口", "Open Window")) {
+                bringMainWindowToFront()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button(L10n.t("退出", "Quit")) {
+                NSApp.terminate(nil)
+            }
+            .buttonStyle(.plain)
+            .font(.system(size: 11.5))
+            .foregroundStyle(.secondary)
+        }
+    }
+
+    private func bringMainWindowToFront() {
+        openWindow(id: "main")
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}

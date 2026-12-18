@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core-and-tools:
+    name: OpenProxyCore Tests & CLI Tools
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Toolchain
+        run: swift --version
+
+      - name: Run OpenProxyCore Tests
+        run: swift test --package-path Packages/OpenProxyCore
+
+      - name: Build openproxy-cli
+        run: swift build --package-path Tools/openproxy-cli
+
+      - name: Smoke Test openproxy-cli
+        run: |
+          swift run --package-path Tools/openproxy-cli openproxy-cli --help
+          swift run --package-path Tools/openproxy-cli openproxy-cli status
+
+      - name: Build openproxy-probe
+        run: swift build --package-path Tools/openproxy-probe
+
+      - name: Smoke Test openproxy-probe
+        run: swift run --package-path Tools/openproxy-probe openproxy-probe --help
+
+  macos-app-unsigned-build:
+    name: macOS App & System Extension (Unsigned Build)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Show Versions
+        run: |
+          xcodebuild -version
+          xcodegen --version
+
+      - name: Verify LocalSigning.xcconfig Is Absent
+        run: test ! -f Config/LocalSigning.xcconfig
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Debug (Unsigned)
+        run: |
+          xcodebuild \
+            -project OpenProxy.xcodeproj \
+            -scheme OpenProxy \
+            -configuration Debug \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build
+
+      - name: Build Release (Unsigned)
+        run: |
+          xcodebuild \
+            -project OpenProxy.xcodeproj \
+            -scheme OpenProxy \
+            -configuration Release \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            build

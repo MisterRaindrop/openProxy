@@ -1,0 +1,337 @@
+import Foundation
+import Synchronization
+
+/// Fault-injectable fake services enabling SwiftUI previews and unit tests
+/// to verify every UI state without requiring a signed System Extension.
+public actor FakeTunnelController: TunnelControlling {
+    private var state: TunnelState
+    private var sessionID = UUID()
+    private var appliedRevision: UInt64 = 1
+    private var continuations: [UUID: AsyncStream<TunnelState>.Continuation] = [:]
+    public var simulatedDelayNanoseconds: UInt64 = 120_000_000
+    public var injectedApplyError: Error?
+
+    public init(initialState: TunnelState = .connected(appliedRevision: 1, sessionID: UUID())) {
+        self.state = initialState
+        if case .connected(let rev, let sid) = initialState {
+            self.appliedRevision = rev
+            self.sessionID = sid
+        }
+    }
+
+    public var currentState: TunnelState { state }
+
+    public func stateStream() -> AsyncStream<TunnelState> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            continuation.yield(state)
+            continuations[id] = continuation
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeContinuation(id) }
+            }
+        }
+    }
+
+    private func removeContinuation(_ id: UUID) {
+        continuations.removeValue(forKey: id)
+    }
+
+    public func setState(_ newState: TunnelState) {
+        self.state = newState
+        for c in continuations.values {
+            c.yield(newState)
+        }
+    }
+
+    public func installAndActivateExtension() async throws {
+        setState(.activating)
+        try? await Task.sleep(nanoseconds: simulatedDelayNanoseconds)
+        setState(.stopped)
+    }
+
+    public func startTunnel(config: RoutingConfig) async throws {
+        setState(.activating)
+        try? await Task.sleep(nanoseconds: simulatedDelayNanoseconds)
+        sessionID = UUID()
+        appliedRevision = config.revision
+        setState(.connected(appliedRevision: appliedRevision, sessionID: sessionID))
+    }
+
+    public func applyConfig(_ config: RoutingConfig) async throws -> ApplyResult {
+        if let err = injectedApplyError { throw err }
+        if !config.hasAnyEnabledProxyRule {
+            setState(.stopped)
+            return ApplyResult(accepted: true, sessionID: sessionID, appliedRevision: config.revision, reason: "无启用规则，已自动停用")
+        }
+        appliedRevision = config.revision
+        if !state.isRunning {
+            sessionID = UUID()
+        }
+        setState(.connected(appliedRevision: appliedRevision, sessionID: sessionID))
+        return ApplyResult(accepted: true, sessionID: sessionID, appliedRevision: appliedRevision)
+    }
+
+    public func stopTunnel() async throws {
+        setState(.stopped)
+    }
+
+    public func emergencyStop() async {
+        setState(.stopped)
+    }
+
+    public func uninstallExtension() async throws {
+        setState(.notInstalled)
+    }
+
+    public func fetchHealth() async throws -> ProviderHealthInfo {
+        ProviderHealthInfo(
+            sessionID: sessionID,
+            appliedRevision: appliedRevision,
+            credentialEpoch: 1,
+            missingCredentialProxyIDs: [],
+            activeFlowCount: state.isRunning ? 2 : 0,
+            totalBypassedCount: 418
+        )
+    }
+}
+
+public final class FakeCredentialStore: CredentialStoring, @unchecked Sendable {
+    private let storage = Mutex<[String: String]>([:])
+
+    public init() {}
+
+    public func savePassword(_ password: String, forKey key: String) throws {
+        storage.withLock { $0[key] = password }
+    }
+
+    public func loadPassword(forKey key: String) throws -> String? {
+        storage.withLock { $0[key] }
+    }
+
+    public func deletePassword(forKey key: String) throws {
+        storage.withLock { _ = $0.removeValue(forKey: key) }
+    }
+}
+
+public struct FakeAppDiscovery: AppDiscovering {
+    public init() {}
+
+    public func inspectApplication(at url: URL) throws -> DiscoveredApp {
+        let name = url.deletingPathExtension().lastPathComponent
+        let normalized = PathNormalizer.normalize(url.path, resolveSymlinks: false)
+        let isCustom = !normalized.hasPrefix("/Applications/")
+        return DiscoveredApp(
+            displayName: name.isEmpty ? "Unknown App" : name,
+            bundleIdentifier: "app.local.\(name.lowercased().replacingOccurrences(of: " ", with: ""))",
+            signingIdentifier: "app.local.\(name.lowercased().replacingOccurrences(of: " ", with: ""))",
+            bundlePath: normalized.hasSuffix(".app") ? normalized : nil,
+            executablePath: normalized.hasSuffix(".app") ? "\(normalized)/Contents/MacOS/\(name)" : normalized,
+            isRunning: false,
+            runningPID: nil,
+            isCustomPath: isCustom,
+            isTranslocated: PathNormalizer.isAppTranslocated(normalized)
+        )
+    }
+
+    public func listRunningApplications() async -> [DiscoveredApp] {
+        [
+            DiscoveredApp(
+                displayName: "ExampleApp",
+                bundleIdentifier: "com.example.app",
+                signingIdentifier: "com.example.app",
+                bundlePath: "~/Applications/ExampleApp.app",
+                executablePath: "~/Applications/ExampleApp.app/Contents/MacOS/ExampleApp",
+                isRunning: true,
+                runningPID: 4201,
+                isCustomPath: true
+            ),
+            DiscoveredApp(
+                displayName: "Safari",
+                bundleIdentifier: "com.apple.Safari",
+                signingIdentifier: "com.apple.Safari",
+                bundlePath: "/Applications/Safari.app",
+                executablePath: "/Applications/Safari.app/Contents/MacOS/Safari",
+                isRunning: true,
+                runningPID: 3102,
+                isCustomPath: false
+            ),
+            DiscoveredApp(
+                displayName: "Terminal",
+                bundleIdentifier: "com.apple.Terminal",
+                signingIdentifier: "com.apple.Terminal",
+                bundlePath: "/System/Applications/Utilities/Terminal.app",
+                executablePath: "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+                isRunning: true,
+                runningPID: 2811,
+                isCustomPath: false
+            )
+        ]
+    }
+
+    public func listInstalledApplications() async -> [DiscoveredApp] {
+        await listRunningApplications() + [
+            DiscoveredApp(
+                displayName: "ExampleBrowser",
+                bundleIdentifier: "com.example.browser",
+                signingIdentifier: "com.example.browser",
+                bundlePath: "/Applications/ExampleBrowser.app",
+                executablePath: "/Applications/ExampleBrowser.app/Contents/MacOS/ExampleBrowser",
+                isRunning: false,
+                isCustomPath: false
+            )
+        ]
+    }
+
+    public func relaunchApplication(bundlePath: String?, bundleIdentifier: String?, runningPID: Int32?) async throws {}
+}
+
+public struct FakeProxyProber: ProxyProbing {
+    public init() {}
+
+    public func probe(endpoint: ProxyEndpoint, credentials: ProxyCredentials?) async -> ProbeReport {
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        return ProbeReport(
+            executor: .appProcess,
+            proxyName: endpoint.name,
+            tcpConnect: ProbeStageResult(name: "上游 TCP 可达", status: .passed, latencyMs: 18, detail: "\(endpoint.host):\(endpoint.port) 握手成功"),
+            tcpTunnel: ProbeStageResult(name: "代理 TCP 隧道", status: .passed, latencyMs: 136, detail: "经 \(endpoint.proto.rawValue) 建立目标连接成功"),
+            udpAssociate: ProbeStageResult(
+                name: "SOCKS5 UDP 控制握手",
+                status: endpoint.proto == .socks5 ? .skipped : .skipped,
+                detail: "Use Tools/openproxy-probe to verify upstream SOCKS5 UDP independently"
+            ),
+            udpEcho: ProbeStageResult(
+                name: "UDP 双向回包",
+                status: .skipped,
+                detail: "由独立探测工具验证"
+            )
+        )
+    }
+}
+
+public actor FakeConnectionObserver: ConnectionObserving {
+    private let sessionID = UUID()
+    private var events: [ConnectionEvent]
+    private var activeFlows: [ActiveFlowInfo]
+
+    public init() {
+        self.activeFlows = [
+            ActiveFlowInfo(
+                appName: "ExampleApp",
+                processPath: "~/Applications/ExampleApp.app/Contents/MacOS/ExampleApp",
+                transport: .tcp,
+                destination: "api.example.com:443",
+                outletLabel: "Local SOCKS5",
+                bytesUp: 48_120,
+                bytesDown: 192_400
+            )
+        ]
+        self.events = [
+            ConnectionEvent(
+                sequence: 1,
+                appName: "ExampleApp",
+                signingIdentifier: "com.example.app",
+                processPath: "~/Applications/ExampleApp.app/Contents/MacOS/ExampleApp",
+                transport: .tcp,
+                destination: "api.example.com:443",
+                destinationSource: "remoteHostname",
+                action: .proxied,
+                outletLabel: "Local SOCKS5",
+                reason: "Matched app rule ExampleApp → Local SOCKS5",
+                latencyMs: 132
+            ),
+            ConnectionEvent(
+                sequence: 2,
+                appName: "Safari",
+                signingIdentifier: "com.apple.Safari",
+                processPath: "/Applications/Safari.app/Contents/MacOS/Safari",
+                transport: .tcp,
+                destination: "apple.com:443",
+                destinationSource: "remoteHostname",
+                action: .systemDefault,
+                outletLabel: "系统默认路径",
+                reason: "未匹配规则 → 返回系统默认路径"
+            )
+        ]
+    }
+
+    public func fetchSnapshot(sinceCursor: UInt64, maxEvents: Int) async throws -> ConnectionSnapshot {
+        let filtered = events.filter { $0.sequence > sinceCursor }.prefix(maxEvents)
+        let next = events.map(\.sequence).max() ?? sinceCursor
+        return ConnectionSnapshot(
+            sessionID: sessionID,
+            activeFlows: activeFlows,
+            events: Array(filtered),
+            nextCursor: next,
+            droppedEventCount: 0
+        )
+    }
+
+    public func clearHistory() async throws {
+        events.removeAll()
+    }
+}
+
+public actor FakeConfigEditor: ConfigEditing {
+    private var config: RoutingConfig
+
+    public init(initialConfig: RoutingConfig? = nil) {
+        if let initialConfig {
+            self.config = initialConfig
+        } else {
+            let defaultProxy = ProxyEndpoint(
+                name: "Local SOCKS5",
+                proto: .socks5,
+                host: "127.0.0.1",
+                port: 1080,
+                isDefault: true
+            )
+            let exampleRule = AppRule(
+                displayName: "ExampleApp",
+                target: .bundlePrefix(
+                    bundlePath: "~/Applications/ExampleApp.app",
+                    bundleIdentifier: "com.example.app",
+                    signingIdentifier: "com.example.app"
+                ),
+                outlet: .proxy(defaultProxy.id),
+                protocolPolicy: .tcpOnly,
+                isEnabled: true,
+                isCustomPath: true
+            )
+            self.config = RoutingConfig(
+                revision: 1,
+                ownerUID: getuid(),
+                isMasterEnabled: true,
+                proxies: [defaultProxy],
+                appRules: [exampleRule]
+            )
+        }
+    }
+
+    public func loadConfig() async throws -> RoutingConfig {
+        config
+    }
+
+    public func saveConfig(_ config: RoutingConfig) async throws -> RoutingConfig {
+        var next = config
+        next.revision = max(self.config.revision + 1, config.revision)
+        self.config = next
+        return next
+    }
+}
+
+public final class FakeLaunchAtLoginController: LaunchAtLoginControlling, @unchecked Sendable {
+    private let state: Mutex<Bool>
+
+    public init(initialEnabled: Bool = false) {
+        self.state = Mutex(initialEnabled)
+    }
+
+    public var isEnabled: Bool {
+        state.withLock { $0 }
+    }
+
+    public func setEnabled(_ enabled: Bool) throws {
+        state.withLock { $0 = enabled }
+    }
+}

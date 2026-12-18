@@ -1,0 +1,16 @@
+// Shared build settings for OpenProxy (no personal Team IDs or private paths)
+MACOSX_DEPLOYMENT_TARGET = 15.0
+SWIFT_VERSION = 6.0
+SWIFT_STRICT_CONCURRENCY = complete
+ENABLE_HARDENED_RUNTIME = YES
+COMBINE_HIDPI_IMAGES = YES
+MARKETING_VERSION = 0.1.0
+CURRENT_PROJECT_VERSION = 1
+
+// Default bundle identifier prefix (overridable via Config/LocalSigning.xcconfig)
+OPENPROXY_BUNDLE_ID_PREFIX = io.github.misterraindrop.openproxy
+OPENPROXY_APP_BUNDLE_ID = $(OPENPROXY_BUNDLE_ID_PREFIX)
+OPENPROXY_EXTENSION_BUNDLE_ID = $(OPENPROXY_BUNDLE_ID_PREFIX).extension
+
+// Optional local signing override (gitignored)
+#include? "LocalSigning.xcconfig"

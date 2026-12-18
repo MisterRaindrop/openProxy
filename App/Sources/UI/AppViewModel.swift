@@ -515,11 +515,13 @@ public final class AppViewModel {
                 }
             } else {
                 if tunnelState.isRunning {
-                    let result = try await tunnel.applyConfig(config)
-                    appliedRevision = result.appliedRevision
-                    if (await tunnel.currentState).isRunning {
+                    do {
                         try await tunnel.stopTunnel()
+                    } catch {
+                        await tunnel.emergencyStop()
                     }
+                    healthInfo = nil
+                    bannerErrorMessage = nil
                 }
             }
         } catch {

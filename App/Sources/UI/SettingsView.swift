@@ -145,45 +145,6 @@ public struct SettingsView: View {
                     }
                 }
                 .padding(14)
-
-                Divider()
-
-                // Prominent Emergency Stop Row
-                HStack(alignment: .center, spacing: 14) {
-                    Image(systemName: "hand.raised.fill")
-                        .font(.system(size: 18))
-                        .foregroundStyle(Color(nsColor: .systemRed))
-                        .frame(width: 30, height: 30)
-                        .background(
-                            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color(nsColor: .systemRed).opacity(0.12))
-                        )
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(L10n.t("紧急停用（立即恢复系统默认路径）", "Emergency Stop (Restore System Default Immediately)"))
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: .systemRed))
-                        Text(L10n.t(
-                            "不依赖系统扩展响应。遇到网络卡顿、代理故障或扩展无响应时，一键停止透明代理会话并恢复 macOS 原有网络。",
-                            "Does not wait for extension responsiveness. Immediately tears down the transparent proxy session and restores macOS networking."
-                        ))
-                            .font(.system(size: 11.5))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Spacer(minLength: 12)
-
-                    Button(role: .destructive) {
-                        Task { await viewModel.emergencyStop() }
-                    } label: {
-                        Label(L10n.t("紧急停用", "Emergency Stop"), systemImage: "bolt.slash.fill")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(Color(nsColor: .systemRed))
-                    .controlSize(.regular)
-                }
-                .padding(14)
-                .background(Color(nsColor: .systemRed).opacity(0.045))
             }
         }
     }

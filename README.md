@@ -31,7 +31,7 @@
 - **Per-site browser routing without HTTPS MITM** — Evaluate ordered domain, wildcard (`*.example.com`), IP/CIDR, and port rules using `remoteHostname` and bounded (2 s / 4 KiB) plaintext TLS ClientHello SNI & HTTP `Host` peeking with raw byte replay.
 - **Per-app protocol policies** — Leave UDP untouched by default (`TCP Only`), enable `TCP + UDP` via SOCKS5 `UDP ASSOCIATE` per app, or choose `QUIC → TCP` to reject UDP 443 and encourage clean TCP fallback.
 - **Live flow inspector & offline Dry-Run** — Watch active flows and bounded in-memory history, inspect exact rule matches and upstream errors, create rules in one click, and preview routing decisions offline without opening connections.
-- **Native macOS UX + CLI & MCP** — Menu Bar quick controls, routing profiles, Launch at Login, live **English / 简体中文** language switching, Emergency Stop, a read-only CLI, and a stdio MCP server.
+- **Native macOS UX + CLI & MCP** — Menu Bar resident mode (hide on window close), routing profiles, Launch at Login, live **English / 简体中文** language switching, a read-only CLI, and a stdio MCP server.
 
 ---
 

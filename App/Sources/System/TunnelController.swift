@@ -215,8 +215,8 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
             let proto = NETunnelProviderProtocol()
             proto.providerBundleIdentifier = identifier
             proto.serverAddress = "OpenProxy"
-            // Startup contract: "config" is ConfigCodec JSON. Secrets are delivered strictly in memory via options.
-            proto.providerConfiguration = ["config": try ConfigStore.encode(config)]
+            // Only ordinary proxy credentials go in startup options. Managed secrets stay in the app.
+            proto.providerConfiguration = ["config": try ConfigStore.encode(config.redactedForExtension())]
             if existing == nil || !manager.isEnabled { publish(.needsVPNPermission) }
             manager.protocolConfiguration = proto
             manager.localizedDescription = "OpenProxy"
@@ -249,6 +249,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
         return try config.proxies.compactMap { endpoint in
             try Task.checkCancellation()
             guard seen.insert(endpoint.id).inserted,
+                  !endpoint.isManagedTunnel,
                   let key = endpoint.credentialKey, !key.isEmpty,
                   let password = try credentials.loadPassword(forKey: key) else { return nil }
             return CredentialUpdatePayload(proxyID: endpoint.id, username: endpoint.username ?? "", password: password)
@@ -500,7 +501,9 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
         let updates = try await credentialUpdates(for: config)
         try checkRun(id)
         guard epoch == credentialEpoch, sessionID == target else { throw BridgeError.busy }
-        let payload = IPCRequest.applyConfig(config: config, credentials: updates, credentialEpoch: epoch)
+        let payload = IPCRequest.applyConfig(
+            config: config.redactedForExtension(), credentials: updates, credentialEpoch: epoch
+        )
         // applyConfig is the provider's signal to reinstall NENetworkRules. Allow time for
         // macOS on a mode change or when resyncing an unknown snapshot after reconnect.
         // Keep the last confirmed mode until both the apply reply and hello agree.
@@ -545,11 +548,11 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
     func probeProxy(endpoint: ProxyEndpoint, credentials: ProxyCredentials?) async throws -> ProbeReport? {
         await restoreIfNeeded()
         guard phase == .connected, manager?.connection.status == .connected else { return nil }
-        let update = credentials.map {
+        let update = endpoint.isManagedTunnel ? nil : credentials.map {
             CredentialUpdatePayload(proxyID: $0.proxyID, username: $0.username, password: $0.password)
         }
         let request = IPCRequest.probeProxy(
-            endpoint: endpoint, credentials: update, testHost: "example.com", testPort: 443
+            endpoint: endpoint.redactedForExtension(), credentials: update, testHost: "example.com", testPort: 443
         )
         guard case .probeReport(let report) = try await send(request, timeout: .seconds(20)),
               report.executor == .systemExtension else { throw BridgeError.unexpectedReply }

@@ -182,7 +182,15 @@ public final class AppViewModel {
     public var config: RoutingConfig = RoutingConfig(ownerUID: getuid())
     public var desiredRevision: UInt64 = 1
     public var appliedRevision: UInt64 = 0
-    public var tunnelState: TunnelState = .notInstalled
+    public var tunnelState: TunnelState = .notInstalled {
+        didSet {
+            if case .connected(_, let sessionID) = tunnelState {
+                currentTrafficSessionID = sessionID
+            } else if !tunnelState.isRunning {
+                currentTrafficSessionID = nil
+            }
+        }
+    }
     public var healthInfo: ProviderHealthInfo?
     public var isSyncingConfig: Bool = false
     public var isLaunchAtLoginEnabled: Bool = false
@@ -238,9 +246,20 @@ public final class AppViewModel {
     public var exceededProxyIDs: Set<ProxyID> = []
     private var notifiedMilestones: Set<String> = []
     private var syncedTrafficPeriods: [ProxyID: String] = [:]
+    private var currentTrafficSessionID: UUID? {
+        didSet {
+            if currentTrafficSessionID != oldValue { syncedTrafficPeriods.removeAll() }
+        }
+    }
     private var clearedSessionWatermarks: [String: TrafficLedger.ProxySessionWatermark] = [:]
     private var trafficFetchGeneration: UInt64 = 0
     private var trafficLedgerLoadFailed = false
+    private var unreadableLedgerMessage: String {
+        L10n.t(
+            "读取流量账本失败，已暂停写入并阻止限额代理。请恢复或清空账本。",
+            "Unable to load the traffic ledger. Writes are paused and proxies with quotas are blocked until the ledger is restored or cleared."
+        )
+    }
 
     // MARK: - Profile & Rules Sheet State
 
@@ -444,10 +463,21 @@ public final class AppViewModel {
         isLaunchAtLoginEnabled = launchAtLogin.isEnabled
         singBoxBinaryPath = await singBoxTunnels.resolvedBinaryPath()
 
+        var migrationError: String?
         do {
-            let loaded = try await configEditor.loadConfig()
-            config = loaded
-            desiredRevision = loaded.revision
+            config = try await configEditor.loadConfig()
+            if config.proxies.contains(where: { $0.isSingBoxTunnel && $0.hasEmbeddedManagedSecrets }) {
+                do {
+                    config = try await saveConfigWithCredentials(config)
+                } catch {
+                    // Keep the original draft for a retry. All later saves also run migration.
+                    migrationError = L10n.t(
+                        "隧道凭据迁移失败，原配置仍含明文凭据：\(error.localizedDescription)",
+                        "Tunnel credential migration failed. The original configuration still contains plaintext credentials: \(error.localizedDescription)"
+                    )
+                }
+            }
+            desiredRevision = config.revision
         } catch {
             bannerErrorMessage = L10n.t(
                 "读取配置失败：\(error.localizedDescription)",
@@ -460,10 +490,7 @@ public final class AppViewModel {
         } catch {
             // Never replace an unreadable or newer ledger with an empty one on the next poll.
             trafficLedgerLoadFailed = true
-            bannerErrorMessage = L10n.t(
-                "读取流量账本失败，已暂停写入以保留原文件",
-                "Unable to load the traffic ledger. Writes are paused to preserve the file."
-            )
+            bannerErrorMessage = unreadableLedgerMessage
         }
         recomputeExceededProxyIDs()
 
@@ -505,15 +532,18 @@ public final class AppViewModel {
             }
         }
 
+        var readyToReconcile = true
         if tunnelState.isRunning {
             await refreshHealthQuietly()
             if appliedRevision < desiredRevision {
-                await pushConfigToTunnelIfReady()
+                readyToReconcile = await pushConfigToTunnelIfReady()
             }
         } else if case .stopped = tunnelState, config.hasAnyEnabledProxyRule {
-            await pushConfigToTunnelIfReady()
+            readyToReconcile = await pushConfigToTunnelIfReady()
         }
-        await reconcileManagedTunnels()
+        if readyToReconcile { await reconcileManagedTunnels() }
+        if let migrationError { bannerErrorMessage = migrationError }
+        if trafficLedgerLoadFailed, bannerErrorMessage == nil { bannerErrorMessage = unreadableLedgerMessage }
 
         if trafficObserver != nil {
             trafficPollingTask = Task { [weak self] in
@@ -546,6 +576,10 @@ public final class AppViewModel {
     public func shutdownForTermination() async {
         stopObserving()
         await refreshTrafficUsageNow()
+        await stopAllTunnels()
+    }
+
+    private func stopAllTunnels() async {
         await sshTunnels.stopAll()
         await singBoxTunnels.stopAll()
         do {
@@ -553,6 +587,7 @@ public final class AppViewModel {
         } catch {
             await tunnel.emergencyStop()
         }
+        healthInfo = nil
     }
 
     private func handleTunnelStateUpdate(_ newState: TunnelState) async {
@@ -562,7 +597,7 @@ public final class AppViewModel {
         if case .connected(_, let sessionID) = newState {
             // Same-session config changes sync after applyConfig returns.
             if case .connected(_, sessionID) = previous { return }
-            bannerErrorMessage = nil
+            if !trafficLedgerLoadFailed { bannerErrorMessage = nil }
             syncedTrafficPeriods.removeAll()
             await refreshTrafficUsageNow()
             if syncedTrafficPeriods.isEmpty {
@@ -593,6 +628,7 @@ public final class AppViewModel {
 
     public func isProxyQuotaExceeded(_ proxy: ProxyEndpoint) -> Bool {
         guard let policy = proxy.quotaPolicy, policy.isEnabled else { return false }
+        guard !trafficLedgerLoadFailed else { return true }
         let summary = trafficSummary(for: proxy)
         return summary.bypassedForPeriodKey != summary.periodKey
             && policy.isExceeded(bytesUp: summary.bytesUp, bytesDown: summary.bytesDown)
@@ -616,9 +652,18 @@ public final class AppViewModel {
     private func syncTrafficBaselinesToExtension() async {
         guard let trafficObserver else { return }
         let now = Date()
-        let baselines = config.proxies.map { trafficLedger.baseline(for: $0, now: now) }
+        // Clearing the file must still discount bytes already seen in this live session.
+        var ledger = trafficLedger
+        if !clearedSessionWatermarks.isEmpty { ledger.sessionWatermarks = clearedSessionWatermarks }
+        let sessionID = currentTrafficSessionID
+        let baselines = config.proxies.compactMap { proxy -> ProxyTrafficBaseline? in
+            // A missing baseline blocks the proxy, even if the extension previously had a bypass.
+            if trafficLedgerLoadFailed && proxy.quotaPolicy?.isEnabled == true { return nil }
+            return ledger.baseline(for: proxy, sessionID: sessionID, now: now)
+        }
         do {
             try await trafficObserver.syncTrafficBaselines(baselines)
+            guard sessionID == currentTrafficSessionID else { return }
             syncedTrafficPeriods = Dictionary(
                 baselines.map { ($0.proxyID, $0.periodKey) }, uniquingKeysWith: { first, _ in first }
             )
@@ -634,6 +679,7 @@ public final class AppViewModel {
         let generation = trafficFetchGeneration
         guard let snapshot = try? await trafficObserver.fetchTrafficUsage(),
               !Task.isCancelled, generation == trafficFetchGeneration else { return }
+        currentTrafficSessionID = snapshot.sessionID
 
         // Clearing the file must not turn a cumulative session replay into new usage.
         if !clearedSessionWatermarks.isEmpty {
@@ -645,7 +691,7 @@ public final class AppViewModel {
         let exceeded = trafficLedger.merge(snapshot: snapshot, proxies: config.proxies)
         exceededProxyIDs = exceeded
         // A partial snapshot only reports exceedances for the proxies it contains.
-        if snapshot.proxies.count < config.proxies.count {
+        if trafficLedgerLoadFailed || snapshot.proxies.count < config.proxies.count {
             recomputeExceededProxyIDs()
         }
         if !trafficLedgerLoadFailed {
@@ -662,7 +708,7 @@ public final class AppViewModel {
         if config.proxies.contains(where: { syncedTrafficPeriods[$0.id] != trafficSummary(for: $0).periodKey }) {
             await syncTrafficBaselinesToExtension()
         }
-        if !previouslyExceeded.isSubset(of: exceededProxyIDs) {
+        if !isSyncingConfig, !previouslyExceeded.isSubset(of: exceededProxyIDs) {
             await reconcileManagedTunnels()
         }
     }
@@ -692,6 +738,10 @@ public final class AppViewModel {
     }
 
     public func resetProxyTraffic(for proxyID: ProxyID) async {
+        guard !trafficLedgerLoadFailed else {
+            bannerErrorMessage = unreadableLedgerMessage
+            return
+        }
         guard let proxy = config.proxy(id: proxyID) else { return }
         if tunnelState.isRunning { await refreshTrafficUsageNow() }
         trafficLedger.resetCurrentPeriod(for: proxy)
@@ -701,6 +751,10 @@ public final class AppViewModel {
     }
 
     public func setProxyQuotaBypassed(_ bypassed: Bool, for proxyID: ProxyID) async {
+        guard !trafficLedgerLoadFailed else {
+            bannerErrorMessage = unreadableLedgerMessage
+            return
+        }
         guard let proxy = config.proxy(id: proxyID) else { return }
         if tunnelState.isRunning { await refreshTrafficUsageNow() }
         trafficLedger.setBypassed(bypassed, for: proxy)
@@ -717,30 +771,84 @@ public final class AppViewModel {
             clearedSessionWatermarks = trafficLedger.sessionWatermarks
         }
         trafficLedger.clearAll()
-        trafficLedgerLoadFailed = false
-        await applyTrafficChange(L10n.t("已清空全部流量统计", "Cleared all traffic statistics"))
+        await applyTrafficChange(L10n.t("已清空全部流量统计", "Cleared all traffic statistics"), clearing: true)
     }
 
-    private func applyTrafficChange(_ message: String) async {
+    private func applyTrafficChange(_ message: String, clearing: Bool = false) async {
         trafficFetchGeneration &+= 1
-        recomputeExceededProxyIDs()
-        if !trafficLedgerLoadFailed, (try? await trafficLedgerStore.saveLedger(trafficLedger)) != nil {
+        if !trafficLedgerLoadFailed || clearing, (try? await trafficLedgerStore.saveLedger(trafficLedger)) != nil {
+            if clearing {
+                trafficLedgerLoadFailed = false
+                if bannerErrorMessage == unreadableLedgerMessage { bannerErrorMessage = nil }
+            }
             showToast(message)
+        } else if trafficLedgerLoadFailed {
+            bannerErrorMessage = unreadableLedgerMessage
         } else {
             bannerErrorMessage = L10n.t(
                 "流量变更仅在本次运行中生效，未能写入账本",
                 "Traffic changes apply to this session only. The ledger could not be saved."
             )
         }
+        recomputeExceededProxyIDs()
         await syncTrafficBaselinesToExtension()
         await reconcileManagedTunnels()
     }
 
     // MARK: - Config Persistence & Reconciliation
 
+    /// All writes, including retries after a failed startup migration, pass through here.
+    private func saveConfigWithCredentials(
+        _ draft: RoutingConfig,
+        proxyPassword: (key: String, value: String)? = nil
+    ) async throws -> RoutingConfig {
+        var updated = draft
+        var writes: [String: String] = [:]
+        if let proxyPassword { writes[proxyPassword.key] = proxyPassword.value }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        for index in updated.proxies.indices {
+            let proxy = updated.proxies[index]
+            guard proxy.isSingBoxTunnel, proxy.hasEmbeddedManagedSecrets else { continue }
+            let key = proxy.credentialKey ?? Self.credentialKey(for: proxy.id)
+            let secrets = ManagedTunnelSecrets(
+                hysteria2Password: proxy.hysteria2?.password,
+                vlessUUID: proxy.vlessReality?.uuid,
+                vlessPublicKey: proxy.vlessReality?.publicKey,
+                vlessShortID: proxy.vlessReality?.shortID
+            )
+            writes[key] = String(decoding: try encoder.encode(secrets), as: UTF8.self)
+            updated.proxies[index] = proxy.strippingSingBoxSecrets()
+            updated.proxies[index].credentialKey = key
+        }
+
+        // An import can change several entries. Undo earlier writes if any write or the disk save fails.
+        var previous: [(key: String, value: String?)] = []
+        do {
+            for (key, value) in writes {
+                let oldValue = try credentials.loadPassword(forKey: key)
+                guard oldValue != value else { continue }
+                try credentials.savePassword(value, forKey: key)
+                previous.append((key, oldValue))
+            }
+            return try await configEditor.saveConfig(updated)
+        } catch {
+            for (key, oldValue) in previous {
+                if let oldValue {
+                    try? credentials.savePassword(oldValue, forKey: key)
+                } else {
+                    try? credentials.deletePassword(forKey: key)
+                }
+            }
+            throw error
+        }
+    }
+
     @discardableResult
     private func persistAndApply(
         syncActiveProfile: Bool = true,
+        proxyPassword: (key: String, value: String)? = nil,
+        pausing: Bool = false,
         afterSave: () async -> Void = {},
         _ mutate: (inout RoutingConfig) -> Void
     ) async -> Bool {
@@ -756,7 +864,7 @@ public final class AppViewModel {
         updated.revision = max(config.revision + 1, desiredRevision + 1)
 
         do {
-            let saved = try await configEditor.saveConfig(updated)
+            let saved = try await saveConfigWithCredentials(updated, proxyPassword: proxyPassword)
             config = saved
             desiredRevision = saved.revision
         } catch {
@@ -769,9 +877,15 @@ public final class AppViewModel {
 
         recomputeExceededProxyIDs()
         await afterSave()
+        if pausing {
+            if tunnelState.isRunning { await refreshTrafficUsageNow() }
+            await stopAllTunnels()
+            return true
+        }
         // Publish remote endpoints to the extension's bypass filter before launching tunnels.
-        await pushConfigToTunnelIfReady()
-        await reconcileManagedTunnels()
+        if await pushConfigToTunnelIfReady() {
+            await reconcileManagedTunnels()
+        }
         return true
     }
 
@@ -812,12 +926,15 @@ public final class AppViewModel {
     }
 
     private func reconcileManagedTunnels() async {
+        let revision = config.revision
         let validManagedIDs = Set(config.proxies.filter(\.isManagedTunnel).map(\.id))
         manuallyStartedSSHTunnelIDs.formIntersection(validManagedIDs)
         manuallyPausedSSHTunnelIDs.formIntersection(validManagedIDs)
 
         let activeSSH = desiredActiveManagedTunnelProxies(matching: \.isSSHTunnel)
         await sshTunnels.reconcile(activeProxies: activeSSH)
+        // A newer save must publish its own bypass targets first.
+        guard revision == config.revision else { return }
         // Quota or manual intent may have changed while awaiting the SSH manager.
         let activeSingBox = desiredActiveManagedTunnelProxies(matching: \.isSingBoxTunnel)
         await singBoxTunnels.reconcile(activeProxies: activeSingBox)
@@ -902,71 +1019,74 @@ public final class AppViewModel {
         await restartManagedTunnel(proxy)
     }
 
-    private func pushConfigToTunnelIfReady() async {
+    @discardableResult
+    private func pushConfigToTunnelIfReady() async -> Bool {
         switch tunnelState {
         case .notInstalled, .needsExtensionApproval, .needsVPNPermission, .needsRestart:
-            return
+            return true
         case .activating:
-            return
+            return false
         case .stopped, .connected, .missingCredentials, .error:
             break
         }
 
         do {
-            if config.hasAnyEnabledProxyRule {
-                if tunnelState.isRunning {
-                    let result = try await tunnel.applyConfig(config)
-                    appliedRevision = result.appliedRevision
-                    if !result.accepted, let reason = result.reason {
-                        bannerErrorMessage = L10n.t(
-                            "配置未生效：\(reason)",
-                            "Configuration was not applied: \(reason)"
-                        )
-                    } else {
-                        bannerErrorMessage = nil
-                    }
-                } else {
-                    try await tunnel.startTunnel(config: config)
-                    let result = try await tunnel.applyConfig(config)
-                    appliedRevision = result.appliedRevision
-                    bannerErrorMessage = nil
+            let pending = config
+            if pending.hasAnyEnabledProxyRule {
+                if !tunnelState.isRunning {
+                    try await tunnel.startTunnel(config: pending)
                 }
+                let result = try await tunnel.applyConfig(pending)
+                appliedRevision = result.appliedRevision
+                guard result.accepted, result.appliedRevision == pending.revision else {
+                    bannerErrorMessage = result.reason ?? L10n.t("配置未生效", "Configuration was not applied")
+                    return false
+                }
+                bannerErrorMessage = trafficLedgerLoadFailed ? unreadableLedgerMessage : nil
                 await refreshTrafficUsageNow()
                 await syncTrafficBaselinesToExtension()
-            } else {
-                if tunnelState.isRunning {
-                    await refreshTrafficUsageNow()
-                    if let result = try? await tunnel.applyConfig(config) {
-                        appliedRevision = result.appliedRevision
-                    }
-                    do {
-                        try await tunnel.stopTunnel()
-                    } catch {
-                        await tunnel.emergencyStop()
-                    }
-                    healthInfo = nil
-                    bannerErrorMessage = nil
+            } else if tunnelState.isRunning {
+                await refreshTrafficUsageNow()
+                if let result = try? await tunnel.applyConfig(pending) {
+                    appliedRevision = result.appliedRevision
                 }
+                do {
+                    try await tunnel.stopTunnel()
+                } catch {
+                    await tunnel.emergencyStop()
+                }
+                healthInfo = nil
+                bannerErrorMessage = trafficLedgerLoadFailed ? unreadableLedgerMessage : nil
             }
+            return pending.revision == config.revision
         } catch {
             bannerErrorMessage = L10n.t(
                 "同步规则至系统扩展失败：\(error.localizedDescription)",
                 "Failed to sync rules to system extension: \(error.localizedDescription)"
             )
+            return false
         }
     }
 
     // MARK: - Master Toggle & Apps Management
 
     public func setMasterEnabled(_ enabled: Bool) async {
-        if !enabled {
-            manuallyStartedSSHTunnelIDs.removeAll()
-        } else {
-            manuallyPausedSSHTunnelIDs.removeAll()
-        }
-        await persistAndApply { cfg in
+        if !enabled { manuallyStartedSSHTunnelIDs.removeAll() }
+        let didSave = await persistAndApply(pausing: !enabled, afterSave: {
+            if enabled { manuallyPausedSSHTunnelIDs.removeAll() }
+        }) { cfg in
             cfg.isMasterEnabled = enabled
         }
+        guard didSave else {
+            if !enabled {
+                // A failed write must never leave routing active or be reported as a saved pause.
+                config.isMasterEnabled = false
+                Self.syncActiveProfileSnapshot(in: &config)
+                await stopAllTunnels()
+            }
+            return
+        }
+        if enabled && config.hasAnyEnabledProxyRule && bannerErrorMessage != nil { return }
         if enabled && !config.hasAnyEnabledProxyRule {
             showToast(L10n.t(
                 "总开关已开启，请为至少一个应用或域名规则指定代理",
@@ -1214,8 +1334,22 @@ public final class AppViewModel {
     // MARK: - Multi-Proxy Management & Probing
 
     public func hasStoredPassword(for proxy: ProxyEndpoint) -> Bool {
-        guard let key = proxy.credentialKey, !key.isEmpty else { return false }
+        guard !proxy.isManagedTunnel, let key = proxy.credentialKey, !key.isEmpty else { return false }
         return (try? credentials.loadPassword(forKey: key)) != nil
+    }
+
+    public func hasStoredManagedSecrets(for proxy: ProxyEndpoint) -> Bool {
+        guard proxy.isSingBoxTunnel else { return false }
+        if proxy.hasEmbeddedManagedSecrets { return true }
+        guard let key = proxy.credentialKey, !key.isEmpty,
+              let value = try? credentials.loadPassword(forKey: key) else { return false }
+        return !value.isEmpty
+    }
+
+    private func loadManagedSecrets(for proxy: ProxyEndpoint) -> ManagedTunnelSecrets? {
+        guard proxy.isSingBoxTunnel, let key = proxy.credentialKey, !key.isEmpty,
+              let value = try? credentials.loadPassword(forKey: key) else { return nil }
+        return try? JSONDecoder().decode(ManagedTunnelSecrets.self, from: Data(value.utf8))
     }
 
     @discardableResult
@@ -1283,6 +1417,15 @@ public final class AppViewModel {
                 serverAliveInterval: max(5, ssh.serverAliveInterval)
             )
         }
+        let existing = editingID.flatMap { config.proxy(id: $0) }
+        var hysteria2 = hysteria2
+        var vlessReality = vlessReality
+        let suppliedSecrets = !(hysteria2?.password ?? "").isEmpty || !(vlessReality?.uuid ?? "").isEmpty
+            || !(vlessReality?.publicKey ?? "").isEmpty || !(vlessReality?.shortID ?? "").isEmpty
+        if let existing, existing.isHysteria2, hysteria2?.password.isEmpty == true {
+            hysteria2?.password = loadManagedSecrets(for: existing)?.hysteria2Password
+                ?? existing.hysteria2?.password ?? ""
+        }
         if let hysteria2 {
             guard !hysteria2.serverHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   hysteria2.serverPort > 0,
@@ -1293,6 +1436,19 @@ public final class AppViewModel {
                 ))
                 return false
             }
+        }
+        if let existing, let previous = existing.vlessReality, var reality = vlessReality {
+            let stored = loadManagedSecrets(for: existing)
+            if reality.uuid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                reality.uuid = stored?.vlessUUID ?? previous.uuid
+            }
+            if reality.publicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                reality.publicKey = stored?.vlessPublicKey ?? previous.publicKey
+            }
+            if reality.shortID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                reality.shortID = stored?.vlessShortID ?? previous.shortID
+            }
+            vlessReality = reality
         }
         if let vlessReality {
             let required = [vlessReality.serverHost, vlessReality.uuid, vlessReality.publicKey, vlessReality.sni]
@@ -1306,11 +1462,10 @@ public final class AppViewModel {
             }
         }
 
-        let existing = editingID.flatMap { config.proxy(id: $0) }
         let endpointID = existing?.id ?? UUID()
         let key = existing?.credentialKey ?? Self.credentialKey(for: endpointID)
         let trimmedUser = isManagedTunnel ? "" : username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let effectivePassword = isManagedTunnel ? "" : password
+        let effectivePassword = isManagedTunnel || clearPassword ? "" : password
         let effectiveClearPassword = isManagedTunnel || clearPassword
         let effectivePlaintextConsent = !isManagedTunnel && allowPlaintextRemoteAuth
         let previouslyStored = existing.map { hasStoredPassword(for: $0) } ?? false
@@ -1340,25 +1495,7 @@ public final class AppViewModel {
         isSavingProxy = true
         defer { isSavingProxy = false }
 
-        var finalCredentialKey: String? = canReuseStoredPassword ? key : nil
-        do {
-            if effectiveClearPassword || (endpointChanged && effectivePassword.isEmpty) {
-                try? credentials.deletePassword(forKey: key)
-                finalCredentialKey = nil
-            } else if !effectivePassword.isEmpty {
-                try credentials.savePassword(effectivePassword, forKey: key)
-                finalCredentialKey = key
-            } else if trimmedUser.isEmpty && !canReuseStoredPassword {
-                try? credentials.deletePassword(forKey: key)
-                finalCredentialKey = nil
-            }
-        } catch {
-            bannerErrorMessage = L10n.t(
-                "保存代理密码至 Keychain 失败：\(error.localizedDescription)",
-                "Failed to save proxy password to Keychain: \(error.localizedDescription)"
-            )
-            return false
-        }
+        let usesKeychain = hysteria2 != nil || vlessReality != nil || canReuseStoredPassword || !effectivePassword.isEmpty
 
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName: String = {
@@ -1379,7 +1516,7 @@ public final class AppViewModel {
             host: trimmedHost,
             port: port,
             username: trimmedUser.isEmpty ? nil : trimmedUser,
-            credentialKey: finalCredentialKey,
+            credentialKey: usesKeychain ? key : nil,
             isDefault: shouldBeDefault,
             allowPlaintextRemoteAuth: effectivePlaintextConsent,
             fallbackProxyID: safeFallbackID,
@@ -1391,18 +1528,21 @@ public final class AppViewModel {
 
         var reboundAppCount = 0
 
-        let didSave = await persistAndApply(afterSave: {
+        let proxyPassword = effectivePassword.isEmpty ? nil : (key: key, value: effectivePassword)
+        let didSave = await persistAndApply(proxyPassword: proxyPassword, afterSave: {
             // A quota edit alone must not undo an explicit disconnect.
             let keepPaused = manuallyPausedSSHTunnelIDs.contains(endpointID)
                 && existing?.quotaPolicy != quotaPolicy && existing?.port == port
-                && existing?.sshTunnel == normalizedSSH && existing?.hysteria2 == hysteria2
-                && existing?.vlessReality == vlessReality
+                && !suppliedSecrets && existing?.sshTunnel == normalizedSSH
+                && existing?.hysteria2 == config.proxy(id: endpointID)?.hysteria2
+                && existing?.vlessReality == config.proxy(id: endpointID)?.vlessReality
             if updatedEndpoint.isManagedTunnel && !keepPaused {
                 markManagedTunnelStarted(endpointID)
             }
-            // Release the previous listener before another manager binds the same port.
+            // A Keychain-only rotation is invisible to the manager's endpoint comparison.
             if let existing, existing.isManagedTunnel,
-               !updatedEndpoint.isManagedTunnel || existing.isSSHTunnel != updatedEndpoint.isSSHTunnel {
+               !updatedEndpoint.isManagedTunnel || existing.isSSHTunnel != updatedEndpoint.isSSHTunnel
+                || (existing.isSingBoxTunnel && suppliedSecrets) {
                 await stopManagedTunnel(existing)
             }
         }) { cfg in
@@ -1437,6 +1577,9 @@ public final class AppViewModel {
             }
         }
         guard didSave else { return false }
+        if !usesKeychain, let oldKey = existing?.credentialKey {
+            deleteUnusedCredential(oldKey)
+        }
         // A connected tunnel already received the baselines after applying the config.
         if !tunnelState.isRunning || !config.hasAnyEnabledProxyRule {
             await syncTrafficBaselinesToExtension()
@@ -1493,9 +1636,6 @@ public final class AppViewModel {
 
     public func deleteProxy(_ proxyID: ProxyID) async {
         guard let target = config.proxy(id: proxyID) else { return }
-        if let key = target.credentialKey, !key.isEmpty {
-            try? credentials.deletePassword(forKey: key)
-        }
 
         var resetRuleCount = 0
         let didSave = await persistAndApply(afterSave: {
@@ -1546,6 +1686,7 @@ public final class AppViewModel {
         }
 
         guard didSave else { return }
+        if let key = target.credentialKey { deleteUnusedCredential(key) }
         probeReportsByProxyID.removeValue(forKey: proxyID)
         if resetRuleCount > 0 {
             showToast(L10n.t(
@@ -1557,25 +1698,33 @@ public final class AppViewModel {
         }
     }
 
-    public func clearStoredProxyPassword(for proxyID: ProxyID) async {
-        guard let proxy = config.proxy(id: proxyID), let key = proxy.credentialKey else { return }
+    @discardableResult
+    private func deleteUnusedCredential(_ key: String) -> Bool {
+        guard !key.isEmpty, !config.proxies.contains(where: { $0.credentialKey == key }) else { return false }
         do {
             try credentials.deletePassword(forKey: key)
-            await persistAndApply { cfg in
-                if let idx = cfg.proxies.firstIndex(where: { $0.id == proxyID }) {
-                    cfg.proxies[idx].credentialKey = nil
-                }
-            }
-            showToast(L10n.t(
-                "已从 macOS Keychain 清除「\(proxy.name)」密码",
-                "Cleared Keychain password for \"\(proxy.name)\""
-            ))
+            return true
         } catch {
             bannerErrorMessage = L10n.t(
                 "清除 Keychain 密码失败：\(error.localizedDescription)",
                 "Failed to clear Keychain password: \(error.localizedDescription)"
             )
+            return false
         }
+    }
+
+    public func clearStoredProxyPassword(for proxyID: ProxyID) async {
+        guard let proxy = config.proxy(id: proxyID), let key = proxy.credentialKey else { return }
+        let didSave = await persistAndApply { cfg in
+            if let idx = cfg.proxies.firstIndex(where: { $0.id == proxyID }) {
+                cfg.proxies[idx].credentialKey = nil
+            }
+        }
+        guard didSave, deleteUnusedCredential(key) else { return }
+        showToast(L10n.t(
+            "已从 macOS Keychain 清除「\(proxy.name)」密码",
+            "Cleared Keychain password for \"\(proxy.name)\""
+        ))
     }
 
     public func probeProxy(
@@ -1621,7 +1770,9 @@ public final class AppViewModel {
 
         let resolvedUser = (overrideUsername ?? endpoint.username ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedPassword: String?
-        if let overridePassword, !overridePassword.isEmpty {
+        if endpoint.isManagedTunnel {
+            resolvedPassword = nil
+        } else if let overridePassword, !overridePassword.isEmpty {
             resolvedPassword = overridePassword
         } else if let key = endpoint.credentialKey, !key.isEmpty {
             resolvedPassword = try? credentials.loadPassword(forKey: key)
@@ -1630,7 +1781,7 @@ public final class AppViewModel {
         }
 
         let probeCredentials: ProxyCredentials?
-        if !resolvedUser.isEmpty || (resolvedPassword?.isEmpty == false) {
+        if !endpoint.isManagedTunnel && (!resolvedUser.isEmpty || resolvedPassword?.isEmpty == false) {
             probeCredentials = ProxyCredentials(
                 proxyID: endpoint.id,
                 username: resolvedUser,
@@ -1640,7 +1791,7 @@ public final class AppViewModel {
             probeCredentials = nil
         }
 
-        let report = await prober.probe(endpoint: endpoint, credentials: probeCredentials)
+        let report = await prober.probe(endpoint: endpoint.redactedForExtension(), credentials: probeCredentials)
         probeReportsByProxyID[endpoint.id] = report
         latestProbeReport = report
         showToast(L10n.t(
@@ -2220,6 +2371,37 @@ public final class AppViewModel {
 
     private static let maxImportBytes = 2 * 1024 * 1024
 
+    private static func importValidationError(_ config: RoutingConfig) -> String? {
+        var proxyIDs = Set<ProxyID>()
+        var localPorts = Set<UInt16>()
+        let invalidPort = L10n.t("导入失败：端口必须为 1–65535", "Import failed: ports must be in 1–65535")
+        for proxy in config.proxies {
+            guard proxyIDs.insert(proxy.id).inserted else {
+                return L10n.t("导入失败：代理 ID 重复", "Import failed: duplicate proxy ID")
+            }
+            let kinds = [proxy.isSSHTunnel, proxy.isHysteria2, proxy.isVLESSReality]
+            guard kinds.filter({ $0 }).count <= 1 else {
+                return L10n.t(
+                    "导入失败：每个代理只能选择一种托管隧道类型",
+                    "Import failed: a proxy can have only one managed tunnel type"
+                )
+            }
+            // Decoding as UInt16 already enforces the upper bound.
+            guard proxy.port > 0, proxy.managedRemotePort != 0 else { return invalidPort }
+            if proxy.isManagedTunnel, !localPorts.insert(proxy.port).inserted {
+                return L10n.t(
+                    "导入失败：多个托管隧道使用本地端口 \(proxy.port)",
+                    "Import failed: multiple managed tunnels use local port \(proxy.port)"
+                )
+            }
+        }
+        if config.domainRules.contains(where: { $0.ports.contains(0) })
+            || config.profiles.contains(where: { $0.domainRules.contains(where: { $0.ports.contains(0) }) }) {
+            return invalidPort
+        }
+        return nil
+    }
+
     public func importConfig(from data: Data) async {
         guard data.count <= Self.maxImportBytes else {
             bannerErrorMessage = L10n.t(
@@ -2230,6 +2412,10 @@ public final class AppViewModel {
         }
         do {
             var decoded = try ConfigCodec.decode(data)
+            if let error = Self.importValidationError(decoded) {
+                bannerErrorMessage = error
+                return
+            }
             let validProxyIDs = Set(decoded.proxies.map(\.id))
             // Security invariant: never allow imported files to bind local Keychain keys
             // or pre-approve remote plaintext authentication.
@@ -2247,7 +2433,10 @@ public final class AppViewModel {
                 }
             }
             let sanitizedImport = decoded
-            let didSave = await persistAndApply(syncActiveProfile: false) { cfg in
+            let didSave = await persistAndApply(syncActiveProfile: false, afterSave: {
+                // An imported endpoint may reuse a local ID with new or missing credentials.
+                await singBoxTunnels.stopAll()
+            }) { cfg in
                 cfg = sanitizedImport
                 cfg.ownerUID = getuid()
             }
@@ -2256,6 +2445,11 @@ public final class AppViewModel {
                 "已导入配置：\(sanitizedImport.proxies.count) 个代理、\(sanitizedImport.appRules.count) 个应用、\(sanitizedImport.domainRules.count) 条规则（凭据需重新配置）",
                 "Imported \(sanitizedImport.proxies.count) proxy/proxies, \(sanitizedImport.appRules.count) app(s), \(sanitizedImport.domainRules.count) rule(s) (re-enter credentials if required)"
             ))
+        } catch is DecodingError {
+            bannerErrorMessage = L10n.t(
+                "导入失败：请检查 JSON 格式及端口范围（1–65535）",
+                "Import failed: check the JSON format and port range (1–65535)"
+            )
         } catch {
             bannerErrorMessage = L10n.t(
                 "导入配置 JSON 失败：\(error.localizedDescription)",
@@ -2347,7 +2541,7 @@ public final class AppViewModel {
         updated.isMasterEnabled = false
         updated.revision += 1
         Self.syncActiveProfileSnapshot(in: &updated)
-        if let saved = try? await configEditor.saveConfig(updated) {
+        if let saved = try? await saveConfigWithCredentials(updated) {
             config = saved
             desiredRevision = saved.revision
         } else {

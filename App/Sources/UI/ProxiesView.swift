@@ -167,8 +167,8 @@ public struct ProxiesView: View {
                 .font(.system(size: 14))
                 .foregroundStyle(Color(nsColor: .systemGreen))
             Text(L10n.t(
-                "安全与隐私说明：所有代理密码仅存放于 macOS Keychain，绝不写入配置文件；月度流量账本（traffic-ledger.json）仅聚合保存各代理与应用维度的字节数统计，绝不记录域名、URL 或远端 IP。",
-                "Security & Privacy: Proxy passwords stay strictly in macOS Keychain and never touch config files. The monthly traffic ledger (traffic-ledger.json) stores only aggregated per-proxy and per-app byte counts — never domains, URLs, or remote IPs."
+                "安全与隐私说明：所有代理密码及 Hysteria 2 / VLESS 密钥均仅存放于 macOS Keychain，绝不写入配置文件或系统扩展；月度流量账本（traffic-ledger.json）仅保存聚合字节数及脱敏应用归因，绝不记录域名、URL 或远端 IP。",
+                "Security & Privacy: All proxy passwords and Hysteria 2 / VLESS secrets are stored strictly in macOS Keychain — never in config files or system extension preferences. The traffic ledger (traffic-ledger.json) stores only aggregated byte counts and redacted app attribution, never domains, URLs, or remote IPs."
             ))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.secondary)
@@ -343,6 +343,9 @@ private struct ProxyEndpointCard: View {
                                     systemImage: managedStatusBadge.icon,
                                     compact: true
                                 )
+                                if viewModel.hasStoredManagedSecrets(for: proxy) {
+                                    StatusPill(L10n.t("Keychain 密钥", "Keychain Secret"), tone: .green, systemImage: "key.fill", compact: true)
+                                }
                             } else if proxy.isVLESSReality {
                                 StatusPill("VLESS + REALITY", tone: .blue, systemImage: "shield.lefthalf.filled", compact: true)
                                 StatusPill(
@@ -351,6 +354,9 @@ private struct ProxyEndpointCard: View {
                                     systemImage: managedStatusBadge.icon,
                                     compact: true
                                 )
+                                if viewModel.hasStoredManagedSecrets(for: proxy) {
+                                    StatusPill(L10n.t("Keychain 密钥", "Keychain Secret"), tone: .green, systemImage: "key.fill", compact: true)
+                                }
                             } else if proxy.isSSHTunnel {
                                 StatusPill(L10n.t("SSH 隧道", "SSH Tunnel"), tone: .blue, systemImage: "terminal", compact: true)
                                 StatusPill(
@@ -1043,8 +1049,8 @@ private struct ProxyEditorSheet: View {
     @State private var hy2ServerHost: String = ""
     @State private var hy2ServerPortText: String = "443"
     @State private var hy2Password: String = ""
-    @State private var hy2SNI: String = "www.bing.com"
-    @State private var hy2InsecureSkipVerify: Bool = true
+    @State private var hy2SNI: String = ""
+    @State private var hy2InsecureSkipVerify: Bool = false
     @State private var hy2UpMbpsText: String = "50"
     @State private var hy2DownMbpsText: String = "200"
 
@@ -1057,11 +1063,15 @@ private struct ProxyEditorSheet: View {
     @State private var vlessShortID: String = ""
     @State private var vlessFingerprint: String = "chrome"
     @State private var vlessFlow: String = "xtls-rprx-vision"
+    @State private var hasStoredManagedSecrets: Bool = false
 
     // Monthly traffic quota fields
     @State private var quotaEnabled: Bool = false
     @State private var quotaAmountText: String = "4.5"
     @State private var quotaUnit: QuotaUnit = .gb
+    @State private var initialQuotaBytes: UInt64?
+    @State private var initialQuotaText: String = ""
+    @State private var initialQuotaUnit: QuotaUnit = .gb
     @State private var quotaDirection: TrafficQuotaDirection = .total
     @State private var quotaResetDay: Int = 1
     @State private var quotaExceededAction: QuotaExceededAction = .blockAndStopSSH
@@ -1125,7 +1135,10 @@ private struct ProxyEditorSheet: View {
 
     private var builtQuotaPolicy: ProxyQuotaPolicy? {
         if quotaEnabled {
-            guard let limitBytes = parsedQuotaLimitBytes else { return nil }
+            let exactPreservedBytes: UInt64? = (initialQuotaBytes != nil && quotaAmountText == initialQuotaText && quotaUnit == initialQuotaUnit)
+                ? initialQuotaBytes
+                : nil
+            guard let limitBytes = exactPreservedBytes ?? parsedQuotaLimitBytes else { return nil }
             return ProxyQuotaPolicy(
                 isEnabled: true,
                 monthlyLimitBytes: limitBytes,
@@ -1172,15 +1185,17 @@ private struct ProxyEditorSheet: View {
                 && parsedSSHRemotePort != nil
                 && !sshUsername.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .hysteria2:
+            let canReuseHy2Secret = hasStoredManagedSecrets && editingProxy?.isHysteria2 == true
             return !hy2ServerHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && parsedHy2Port != nil
-                && !hy2Password.isEmpty
+                && (!hy2Password.isEmpty || canReuseHy2Secret)
         case .vlessReality:
+            let canReuseVlessSecrets = hasStoredManagedSecrets && editingProxy?.isVLESSReality == true
             return !vlessServerHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && parsedVlessPort != nil
-                && !vlessUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (!vlessUUID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || canReuseVlessSecrets)
                 && !vlessSNI.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                && !vlessPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && (!vlessPublicKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || canReuseVlessSecrets)
         case .socks5, .httpConnect:
             return !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 && !needsPlaintextAuthConfirmation
@@ -1364,20 +1379,35 @@ private struct ProxyEditorSheet: View {
 
                             GridRow {
                                 fieldLabel(L10n.t("认证密码", "Password"))
-                                SecureField(L10n.t("必填，Hysteria 2 服务端密码", "Required Hysteria 2 server password"), text: $hy2Password)
+                                SecureField(
+                                    (hasStoredManagedSecrets && editingProxy?.isHysteria2 == true)
+                                        ? L10n.t("已保存在 Keychain（留空保持不变）", "Saved in Keychain (leave blank to keep)")
+                                        : L10n.t("必填，将安全保存至 macOS Keychain", "Required, stored securely in macOS Keychain"),
+                                    text: $hy2Password
+                                )
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12.5, design: .monospaced))
                             }
 
                             GridRow {
                                 fieldLabel("TLS SNI")
-                                HStack(spacing: 10) {
-                                    TextField("www.bing.com", text: $hy2SNI)
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 12, design: .monospaced))
-                                    Toggle(L10n.t("允许自签证书", "Allow Self-Signed"), isOn: $hy2InsecureSkipVerify)
-                                        .toggleStyle(.checkbox)
-                                        .font(.system(size: 11.5))
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 10) {
+                                        TextField(L10n.t("默认同服务器主机名（可选）", "Defaults to server host (optional)"), text: $hy2SNI)
+                                            .textFieldStyle(.roundedBorder)
+                                            .font(.system(size: 12, design: .monospaced))
+                                        Toggle(L10n.t("跳过 TLS 校验（不安全）", "Skip TLS Verify (Insecure)"), isOn: $hy2InsecureSkipVerify)
+                                            .toggleStyle(.checkbox)
+                                            .font(.system(size: 11.5))
+                                    }
+                                    if hy2InsecureSkipVerify {
+                                        Text(L10n.t(
+                                            "警告：已关闭服务器证书校验，将接受任意证书，仅在自建自签证书节点时启用。",
+                                            "Warning: Disables TLS certificate verification and accepts any certificate. Enable only for self-signed servers."
+                                        ))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Color(nsColor: .systemOrange))
+                                    }
                                 }
                             }
 
@@ -1449,7 +1479,12 @@ private struct ProxyEditorSheet: View {
 
                             GridRow {
                                 fieldLabel("UUID")
-                                TextField("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", text: $vlessUUID)
+                                SecureField(
+                                    (hasStoredManagedSecrets && editingProxy?.isVLESSReality == true)
+                                        ? L10n.t("已保存在 Keychain（留空保持不变）", "Saved in Keychain (leave blank to keep)")
+                                        : "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+                                    text: $vlessUUID
+                                )
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12, design: .monospaced))
                             }
@@ -1463,7 +1498,12 @@ private struct ProxyEditorSheet: View {
 
                             GridRow {
                                 fieldLabel("Public Key")
-                                TextField(L10n.t("必填，服务端 REALITY 公钥", "Required server REALITY public key"), text: $vlessPublicKey)
+                                SecureField(
+                                    (hasStoredManagedSecrets && editingProxy?.isVLESSReality == true)
+                                        ? L10n.t("已保存在 Keychain（留空保持不变）", "Saved in Keychain (leave blank to keep)")
+                                        : L10n.t("必填，服务端 REALITY 公钥（存 Keychain）", "Required server REALITY public key (Keychain)"),
+                                    text: $vlessPublicKey
+                                )
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12, design: .monospaced))
                             }
@@ -1471,7 +1511,12 @@ private struct ProxyEditorSheet: View {
                             GridRow {
                                 fieldLabel("Short ID")
                                 HStack(spacing: 8) {
-                                    TextField(L10n.t("例如：a1b2c3d4（可选）", "e.g. a1b2c3d4 (optional)"), text: $vlessShortID)
+                                    TextField(
+                                        (hasStoredManagedSecrets && editingProxy?.isVLESSReality == true)
+                                            ? L10n.t("留空保持 Keychain 原值", "Leave blank to keep Keychain value")
+                                            : L10n.t("例如：a1b2c3d4（可选）", "e.g. a1b2c3d4 (optional)"),
+                                        text: $vlessShortID
+                                    )
                                         .textFieldStyle(.roundedBorder)
                                         .font(.system(size: 12, design: .monospaced))
 
@@ -1983,8 +2028,8 @@ private struct ProxyEditorSheet: View {
             hy2ServerHost = ""
             hy2ServerPortText = "443"
             hy2Password = ""
-            hy2SNI = "www.bing.com"
-            hy2InsecureSkipVerify = true
+            hy2SNI = ""
+            hy2InsecureSkipVerify = false
             hy2UpMbpsText = "50"
             hy2DownMbpsText = "200"
             vlessServerHost = ""
@@ -1995,9 +2040,13 @@ private struct ProxyEditorSheet: View {
             vlessShortID = ""
             vlessFingerprint = "chrome"
             vlessFlow = "xtls-rprx-vision"
+            hasStoredManagedSecrets = false
             quotaEnabled = false
             quotaAmountText = "4.5"
             quotaUnit = .gb
+            initialQuotaBytes = nil
+            initialQuotaText = ""
+            initialQuotaUnit = .gb
             quotaDirection = viewModel.defaultQuotaDirection
             quotaResetDay = 1
             quotaExceededAction = .blockAndStopSSH
@@ -2011,8 +2060,8 @@ private struct ProxyEditorSheet: View {
             hy2ServerHost = ""
             hy2ServerPortText = "443"
             hy2Password = ""
-            hy2SNI = "www.bing.com"
-            hy2InsecureSkipVerify = true
+            hy2SNI = ""
+            hy2InsecureSkipVerify = false
             hy2UpMbpsText = "50"
             hy2DownMbpsText = "200"
             vlessServerHost = ""
@@ -2023,12 +2072,13 @@ private struct ProxyEditorSheet: View {
             vlessShortID = ""
             vlessFingerprint = "chrome"
             vlessFlow = "xtls-rprx-vision"
+            hasStoredManagedSecrets = viewModel.hasStoredManagedSecrets(for: proxy)
 
             if let hy2 = proxy.hysteria2 {
                 editorMode = .hysteria2
                 hy2ServerHost = hy2.serverHost
                 hy2ServerPortText = String(hy2.serverPort)
-                hy2Password = hy2.password
+                hy2Password = ""
                 hy2SNI = hy2.sni
                 hy2InsecureSkipVerify = hy2.insecureSkipVerify
                 hy2UpMbpsText = String(hy2.upMbps)
@@ -2037,10 +2087,10 @@ private struct ProxyEditorSheet: View {
                 editorMode = .vlessReality
                 vlessServerHost = vless.serverHost
                 vlessServerPortText = String(vless.serverPort)
-                vlessUUID = vless.uuid
+                vlessUUID = ""
                 vlessSNI = vless.sni
-                vlessPublicKey = vless.publicKey
-                vlessShortID = vless.shortID
+                vlessPublicKey = ""
+                vlessShortID = ""
                 vlessFingerprint = vless.fingerprint
                 vlessFlow = vless.flow
             } else if let ssh = proxy.sshTunnel {
@@ -2073,6 +2123,9 @@ private struct ProxyEditorSheet: View {
                     let mb = Double(policy.monthlyLimitBytes) / 1_000_000.0
                     quotaAmountText = Self.formatQuotaNumber(mb)
                 }
+                initialQuotaBytes = policy.monthlyLimitBytes
+                initialQuotaText = quotaAmountText
+                initialQuotaUnit = quotaUnit
                 quotaDirection = policy.direction
                 quotaResetDay = min(max(policy.resetDayOfMonth, 1), 28)
                 quotaExceededAction = policy.exceededAction
@@ -2080,6 +2133,9 @@ private struct ProxyEditorSheet: View {
                 quotaEnabled = false
                 quotaAmountText = "4.5"
                 quotaUnit = .gb
+                initialQuotaBytes = nil
+                initialQuotaText = ""
+                initialQuotaUnit = .gb
                 quotaDirection = viewModel.defaultQuotaDirection
                 quotaResetDay = 1
                 quotaExceededAction = .blockAndStopSSH

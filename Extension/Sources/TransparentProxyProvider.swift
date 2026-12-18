@@ -466,15 +466,21 @@ private struct FlowRecord: Sendable {
                     throw ProxyFailureReason.fakeIPWithoutHostname
                 }
                 let backup = primary.fallbackProxyID.flatMap { $0 == id ? nil : snapshot.endpoints[$0] }
+                let effectiveBackup: ProxyEndpoint?
+                if let candidateBackup = backup, session.traffic.isQuotaExceeded(proxyID: candidateBackup.id) {
+                    effectiveBackup = nil
+                } else {
+                    effectiveBackup = backup
+                }
                 // FailoverConnector applies its timeout per attempt. Both attempts and any SNI
                 // read must fit within the registry's single handshake watchdog.
                 let connected = try await FailoverConnector.connectTCP(
-                    primary: primary, fallback: backup, credentialsFor: { snapshot.credentials[$0] },
+                    primary: primary, fallback: effectiveBackup, credentialsFor: { snapshot.credentials[$0] },
                     target: target, dialer: NWConnectionUpstreamDialer(),
-                    timeoutSeconds: backup == nil ? remaining : remaining / 2
+                    timeoutSeconds: effectiveBackup == nil ? remaining : remaining / 2
                 )
                 upstream = connected.handshake.makeBufferedStream()
-                let actualProxyID = connected.usedFallback ? (backup?.id ?? id) : id
+                let actualProxyID = connected.proxyID
                 let app = AppTrafficAttribution.resolve(from: process)
                 registry.setFlowRouting(info.id, proxyID: actualProxyID, app: app)
                 if connected.usedFallback {

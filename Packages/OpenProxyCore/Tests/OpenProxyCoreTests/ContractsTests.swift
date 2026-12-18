@@ -35,6 +35,30 @@ struct ContractsTests {
         #expect(decoded.hasAnyEnabledProxyRule)
     }
 
+    @Test("Legacy traffic baselines decode and IPC preserves the new session counters and expiry")
+    func trafficBaselineCompatibility() throws {
+        let proxyID = UUID()
+        let json = """
+        {"proxyID":"\(proxyID.uuidString)","periodKey":"2026-12-01","bytesUp":100,"bytesDown":200,
+         "flowCount":3,"isQuotaBypassed":true}
+        """
+        let legacy = try JSONDecoder().decode(ProxyTrafficBaseline.self, from: Data(json.utf8))
+        #expect(legacy.proxyID == proxyID && legacy.periodKey == "2026-12-01")
+        #expect(legacy.bytesUp == 100 && legacy.bytesDown == 200 && legacy.flowCount == 3)
+        #expect(legacy.isQuotaBypassed)
+        #expect(legacy.sessionID == nil && legacy.validUntil == nil)
+        #expect(legacy.sessionWatermarkUp == 0 && legacy.sessionWatermarkDown == 0)
+
+        var current = legacy
+        current.sessionID = UUID()
+        current.sessionWatermarkUp = 17
+        current.sessionWatermarkDown = 42
+        current.validUntil = Date(timeIntervalSince1970: 1_798_761_600)
+        let envelope = IPCEnvelope(payload: .syncTrafficBaselines([current]))
+        let data = try JSONEncoder().encode(envelope)
+        #expect(try JSONDecoder().decode(IPCEnvelope.self, from: data) == envelope)
+    }
+
     @Test("ProxyEndpoint.isLoopbackHost rejects spoofed 127. hostnames")
     func loopbackHostValidation() {
         #expect(ProxyEndpoint(name: "Local", proto: .socks5, host: "127.0.0.1", port: 1080).isLoopbackHost)

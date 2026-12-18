@@ -1,7 +1,10 @@
 import Foundation
 
 enum HardBypassFilter {
-    static func upstreamEndpoints(_ proxies: [ProxyEndpoint]) -> Set<DialTarget> {
+    static func upstreamEndpoints(
+        _ proxies: [ProxyEndpoint],
+        resolved: Set<ResolvedUpstreamEndpoint> = []
+    ) -> Set<DialTarget> {
         var endpoints = Set<DialTarget>()
         func insertEndpoint(rawHost: String, port: UInt16) {
             let host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -26,6 +29,11 @@ enum HardBypassFilter {
             }
             if let vless = proxy.vlessReality {
                 insertEndpoint(rawHost: vless.serverHost, port: vless.serverPort)
+            }
+        }
+        for endpoint in resolved {
+            if let parsed = DestinationClassifier.parseIP(endpoint.ip) {
+                endpoints.insert(.ip(parsed.ip, endpoint.port))
             }
         }
         return endpoints

@@ -66,7 +66,7 @@ public struct Hysteria2Config: Codable, Sendable, Equatable, Hashable {
         serverPort: UInt16 = 443,
         password: String = "",
         sni: String = "",
-        insecureSkipVerify: Bool = true,
+        insecureSkipVerify: Bool = false,
         upMbps: Int = 50,
         downMbps: Int = 200
     ) {
@@ -90,7 +90,7 @@ public struct Hysteria2Config: Codable, Sendable, Equatable, Hashable {
             serverPort: c.decodeIfPresent(UInt16.self, forKey: .serverPort) ?? 443,
             password: c.decodeIfPresent(String.self, forKey: .password) ?? "",
             sni: c.decodeIfPresent(String.self, forKey: .sni) ?? "",
-            insecureSkipVerify: c.decodeIfPresent(Bool.self, forKey: .insecureSkipVerify) ?? true,
+            insecureSkipVerify: c.decodeIfPresent(Bool.self, forKey: .insecureSkipVerify) ?? false,
             upMbps: c.decodeIfPresent(Int.self, forKey: .upMbps) ?? 50,
             downMbps: c.decodeIfPresent(Int.self, forKey: .downMbps) ?? 200
         )
@@ -157,6 +157,26 @@ public struct VLESSRealityConfig: Codable, Sendable, Equatable, Hashable {
 
     public var displayTarget: String {
         "\(serverHost):\(serverPort)"
+    }
+}
+
+/// Keychain payload for the app-managed tunnel, separate from proxy authentication.
+public struct ManagedTunnelSecrets: Codable, Sendable, Equatable {
+    public var hysteria2Password: String?
+    public var vlessUUID: String?
+    public var vlessPublicKey: String?
+    public var vlessShortID: String?
+
+    public init(
+        hysteria2Password: String? = nil,
+        vlessUUID: String? = nil,
+        vlessPublicKey: String? = nil,
+        vlessShortID: String? = nil
+    ) {
+        self.hysteria2Password = hysteria2Password
+        self.vlessUUID = vlessUUID
+        self.vlessPublicKey = vlessPublicKey
+        self.vlessShortID = vlessShortID
     }
 }
 
@@ -345,6 +365,40 @@ public struct ProxyEndpoint: Codable, Sendable, Equatable, Identifiable, Hashabl
     public var isSingBoxTunnel: Bool { hysteria2 != nil || vlessReality != nil }
     public var isManagedTunnel: Bool { isSSHTunnel || isSingBoxTunnel }
 
+    public var hasEmbeddedManagedSecrets: Bool {
+        !(hysteria2?.password ?? "").isEmpty || !(vlessReality?.uuid ?? "").isEmpty
+            || !(vlessReality?.publicKey ?? "").isEmpty || !(vlessReality?.shortID ?? "").isEmpty
+    }
+
+    /// Safe to persist after the legacy credentials have been saved to Keychain.
+    public func strippingSingBoxSecrets() -> ProxyEndpoint {
+        var copy = self
+        copy.hysteria2?.password = ""
+        copy.vlessReality?.uuid = ""
+        copy.vlessReality?.publicKey = ""
+        copy.vlessReality?.shortID = ""
+        return copy
+    }
+
+    /// The extension dials the local listener and needs remote endpoints for loop prevention.
+    public func redactedForExtension() -> ProxyEndpoint {
+        guard isManagedTunnel else { return self }
+        return ProxyEndpoint(
+            id: id, name: "proxy-\(id.uuidString.prefix(8))", proto: proto, host: host, port: port,
+            isDefault: false, fallbackProxyID: fallbackProxyID,
+            sshTunnel: sshTunnel.map {
+                SSHTunnelConfig(remoteHost: $0.remoteHost, remotePort: $0.remotePort, username: "")
+            },
+            quotaPolicy: quotaPolicy,
+            hysteria2: hysteria2.map {
+                Hysteria2Config(serverHost: $0.serverHost, serverPort: $0.serverPort)
+            },
+            vlessReality: vlessReality.map {
+                VLESSRealityConfig(serverHost: $0.serverHost, serverPort: $0.serverPort, sni: "")
+            }
+        )
+    }
+
     public var managedRemoteHost: String? {
         sshTunnel?.remoteHost ?? hysteria2?.serverHost ?? vlessReality?.serverHost
     }
@@ -358,9 +412,7 @@ public struct ProxyEndpoint: Codable, Sendable, Equatable, Identifiable, Hashabl
     }
 
     public var requiresAuth: Bool {
-        if let u = username, !u.isEmpty { return true }
-        if let k = credentialKey, !k.isEmpty { return true }
-        return false
+        !isManagedTunnel && (username?.isEmpty == false || credentialKey != nil)
     }
 
     public var isLoopbackHost: Bool {
@@ -562,8 +614,8 @@ public struct DryRunResult: Codable, Sendable, Equatable {
     }
 }
 
-/// Routing configuration pushed atomically via IPC. Managed sing-box configurations can
-/// contain credentials, so use `ConfigCodec.exportSanitizedJSON(_:)` for shared exports.
+/// Use `redactedForExtension()` before sending this configuration to the provider.
+/// For public bug reports, use `ConfigCodec.exportPrivacyRedactedJSON(_:)`.
 public struct RoutingConfig: Codable, Sendable, Equatable {
     public static let currentSchemaVersion = 1
 
@@ -634,6 +686,12 @@ public struct RoutingConfig: Codable, Sendable, Equatable {
 
     public var defaultProxy: ProxyEndpoint? {
         proxies.first(where: { $0.isDefault }) ?? proxies.first
+    }
+
+    public func redactedForExtension() -> RoutingConfig {
+        var copy = self
+        copy.proxies = proxies.map { $0.redactedForExtension() }
+        return copy
     }
 
     public var hasAnyEnabledProxyRule: Bool {

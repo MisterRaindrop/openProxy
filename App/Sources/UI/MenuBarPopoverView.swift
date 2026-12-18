@@ -229,7 +229,7 @@ public struct MenuBarPopoverView: View {
         viewModel.config.proxies.compactMap { proxy in
             guard let progress = viewModel.trafficQuotaProgress(for: proxy) else { return nil }
             let exceeded = viewModel.isProxyQuotaExceeded(proxy)
-            guard exceeded || progress.ratio >= 0.8 else { return nil }
+            guard exceeded || (viewModel.enableQuotaWarnings && progress.ratio >= 0.8) else { return nil }
             return (proxy, progress.countedBytes, progress.limitBytes, progress.ratio, progress.tone, exceeded)
         }
     }

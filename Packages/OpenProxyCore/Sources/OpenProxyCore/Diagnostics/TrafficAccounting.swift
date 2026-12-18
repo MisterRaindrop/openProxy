@@ -176,6 +176,10 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
         "\(periodKey)|\(proxyID.uuidString)"
     }
 
+    private static func watermarkKey(sessionID: UUID, proxyID: ProxyID) -> String {
+        "\(sessionID.uuidString)|\(proxyID.uuidString)"
+    }
+
     @discardableResult
     public mutating func merge(
         snapshot: TrafficUsageSnapshot,
@@ -187,9 +191,9 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
         var exceeded = Set<ProxyID>()
         for traffic in snapshot.proxies {
             guard let proxy = byID[traffic.proxyID] else { continue }
-            let periodKey = Self.periodKey(for: proxy, now: now, calendar: calendar)
+            let periodKey = Self.period(for: proxy, now: now, calendar: calendar).periodKey
             let key = Self.entryKey(periodKey: periodKey, proxyID: proxy.id)
-            let sessionKey = "\(snapshot.sessionID.uuidString)|\(proxy.id.uuidString)"
+            let sessionKey = Self.watermarkKey(sessionID: snapshot.sessionID, proxyID: proxy.id)
             Self.accumulate(
                 traffic,
                 into: &entries[key, default: ProxyTrafficPeriodSummary(periodKey: periodKey, proxyID: proxy.id)],
@@ -205,7 +209,7 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
             }
             exceeded.insert(proxy.id)
         }
-        prune(now: now)
+        prune(now: now, activeSessionID: snapshot.sessionID, activeProxyCount: proxies.count)
         return exceeded
     }
 
@@ -214,9 +218,13 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> ProxyTrafficPeriodSummary {
-        let periodKey = Self.periodKey(for: proxy, now: now, calendar: calendar)
-        let key = Self.entryKey(periodKey: periodKey, proxyID: proxy.id)
-        return entries[key] ?? ProxyTrafficPeriodSummary(periodKey: periodKey, proxyID: proxy.id)
+        let period = Self.period(for: proxy, now: now, calendar: calendar)
+        return summary(for: proxy.id, periodKey: period.periodKey)
+    }
+
+    private func summary(for proxyID: ProxyID, periodKey: String) -> ProxyTrafficPeriodSummary {
+        let key = Self.entryKey(periodKey: periodKey, proxyID: proxyID)
+        return entries[key] ?? ProxyTrafficPeriodSummary(periodKey: periodKey, proxyID: proxyID)
     }
 
     public func baseline(
@@ -224,14 +232,31 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> ProxyTrafficBaseline {
-        let summary = summary(for: proxy, now: now, calendar: calendar)
+        baseline(for: proxy, sessionID: nil, now: now, calendar: calendar)
+    }
+
+    public func baseline(
+        for proxy: ProxyEndpoint,
+        sessionID: UUID?,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> ProxyTrafficBaseline {
+        let period = Self.period(for: proxy, now: now, calendar: calendar)
+        let summary = summary(for: proxy.id, periodKey: period.periodKey)
+        let watermark = sessionID.flatMap {
+            sessionWatermarks[Self.watermarkKey(sessionID: $0, proxyID: proxy.id)]
+        }
         return ProxyTrafficBaseline(
             proxyID: proxy.id,
             periodKey: summary.periodKey,
             bytesUp: summary.bytesUp,
             bytesDown: summary.bytesDown,
             flowCount: summary.flowCount,
-            isQuotaBypassed: summary.bypassedForPeriodKey == summary.periodKey
+            isQuotaBypassed: summary.bypassedForPeriodKey == summary.periodKey,
+            sessionID: sessionID,
+            sessionWatermarkUp: watermark?.bytesUp ?? 0,
+            sessionWatermarkDown: watermark?.bytesDown ?? 0,
+            validUntil: period.nextResetDate
         )
     }
 
@@ -241,7 +266,7 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
         calendar: Calendar = .current
     ) {
         // Live sessions still report cumulative counters. Keep their watermarks across the reset.
-        let periodKey = Self.periodKey(for: proxy, now: now, calendar: calendar)
+        let periodKey = Self.period(for: proxy, now: now, calendar: calendar).periodKey
         let key = Self.entryKey(periodKey: periodKey, proxyID: proxy.id)
         entries[key] = ProxyTrafficPeriodSummary(periodKey: periodKey, proxyID: proxy.id)
     }
@@ -252,7 +277,7 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
         now: Date = Date(),
         calendar: Calendar = .current
     ) {
-        let periodKey = Self.periodKey(for: proxy, now: now, calendar: calendar)
+        let periodKey = Self.period(for: proxy, now: now, calendar: calendar).periodKey
         let key = Self.entryKey(periodKey: periodKey, proxyID: proxy.id)
         entries[key, default: ProxyTrafficPeriodSummary(periodKey: periodKey, proxyID: proxy.id)]
             .bypassedForPeriodKey = bypassed ? periodKey : nil
@@ -263,12 +288,12 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
         sessionWatermarks.removeAll()
     }
 
-    private static func periodKey(for proxy: ProxyEndpoint, now: Date, calendar: Calendar) -> String {
+    private static func period(for proxy: ProxyEndpoint, now: Date, calendar: Calendar) -> TrafficBillingPeriod {
         TrafficBillingPeriod.current(
             resetDay: proxy.quotaPolicy?.resetDayOfMonth ?? 1,
             now: now,
             calendar: calendar
-        ).periodKey
+        )
     }
 
     /// A smaller counter starts a new sequence. Each direction and flow count can reset independently.
@@ -309,7 +334,7 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
         }
     }
 
-    private mutating func prune(now: Date) {
+    private mutating func prune(now: Date, activeSessionID: UUID, activeProxyCount: Int) {
         if entries.count > 12 {
             let byProxy = Dictionary(grouping: entries.values, by: \.proxyID)
             for periods in byProxy.values where periods.count > 12 {
@@ -319,16 +344,21 @@ public struct TrafficLedger: Codable, Sendable, Equatable {
             }
         }
 
+        // The provider may omit an idle proxy and later report its cumulative counters again.
+        let activePrefix = "\(activeSessionID.uuidString)|"
         let cutoff = now.addingTimeInterval(-7 * 24 * 60 * 60)
-        for (key, mark) in sessionWatermarks where mark.updatedAt < cutoff {
+        for (key, mark) in sessionWatermarks where mark.updatedAt < cutoff && !key.hasPrefix(activePrefix) {
             sessionWatermarks.removeValue(forKey: key)
         }
-        if sessionWatermarks.count > 64 {
-            let recent = sessionWatermarks.sorted { lhs, rhs in
-                if lhs.value.updatedAt != rhs.value.updatedAt { return lhs.value.updatedAt > rhs.value.updatedAt }
-                return lhs.key < rhs.key
+        let limit = max(256, activeProxyCount * 4)
+        let excess = sessionWatermarks.count - limit
+        if excess > 0 {
+            let olderSessions = sessionWatermarks.filter { !$0.key.hasPrefix(activePrefix) }
+            let oldestFirst = olderSessions.sorted { lhs, rhs in
+                if lhs.value.updatedAt != rhs.value.updatedAt { return lhs.value.updatedAt < rhs.value.updatedAt }
+                return lhs.key > rhs.key
             }
-            for old in recent.dropFirst(64) {
+            for old in oldestFirst.prefix(excess) {
                 sessionWatermarks.removeValue(forKey: old.key)
             }
         }

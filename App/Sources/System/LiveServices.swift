@@ -52,7 +52,7 @@ public enum LiveServiceFactory {
         let config = ConfigStore()
         let tunnel = TunnelController(credentials: credentials, configStore: config)
         let sshTunnels = SSHTunnelManager()
-        let singBoxTunnels = SingBoxTunnelManager()
+        let singBoxTunnels = SingBoxTunnelManager(credentials: credentials)
         return LiveBackendServices(
             tunnel: tunnel, credentials: credentials, config: config,
             connections: LiveConnectionObserver(tunnel: tunnel),
@@ -102,7 +102,7 @@ struct LiveProxyProber: ProxyProbing {
             if let report = try await tunnel.probeProxy(endpoint: endpoint, credentials: credentials) {
                 return report
             }
-            return await local.probe(endpoint: endpoint, credentials: credentials)
+            return await local.probe(endpoint: endpoint, credentials: endpoint.isManagedTunnel ? nil : credentials)
         } catch {
             // A failed provider probe must not appear to succeed via the app's network path.
             let detail = error is CancellationError ? "已取消探测" : "未收到有效的扩展探测结果"

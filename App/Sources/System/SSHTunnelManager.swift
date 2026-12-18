@@ -8,30 +8,68 @@ import Synchronization
 /// The privileged System Extension continues to dial `127.0.0.1:<localPort>` via SOCKS5 with zero SSH code.
 public actor SSHTunnelManager: SSHTunnelManaging {
     private struct ManagedEntry {
-        let proxyID: ProxyID
-        var config: SSHTunnelConfig
-        var localPort: UInt16
-        var state: SSHTunnelState
+        let config: SSHTunnelConfig
+        let localPort: UInt16
+        let generation: UInt64
+        var state: SSHTunnelState = .connecting
         var task: Task<Void, Never>?
-        var generation: UInt64
         var waiters: [CheckedContinuation<SSHTunnelState, Never>] = []
     }
 
-    private let runningProcesses = Mutex<[ProxyID: Process]>([:])
+    private final class Child: Sendable {
+        let process = Process()
+        let generation: UInt64
+        let stderr = Mutex<Data>(Data())
+
+        init(generation: UInt64) {
+            self.generation = generation
+        }
+
+        // Serialize both readers and never wait for EOF from a helper that inherited stderr.
+        func readAvailableStderr(_ handle: FileHandle) {
+            let finished = stderr.withLock { data in
+                var descriptor = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+                guard Darwin.poll(&descriptor, 1, 0) > 0 else { return false }
+                guard descriptor.revents & Int16(POLLIN) != 0 else { return true }
+                let chunk = handle.availableData
+                guard !chunk.isEmpty else { return true }
+                data.append(chunk.suffix(8192))
+                if data.count > 8192 { data.removeFirst(data.count - 8192) }
+                return false
+            }
+            if finished { handle.readabilityHandler = nil }
+        }
+    }
+
+    private struct Registry {
+        var shuttingDown = false
+        var running: [ProxyID: Child] = [:]
+        var stopping: [ObjectIdentifier: Process] = [:]
+
+        // A retry can reuse both the proxy ID and generation. Only the process identifies this launch.
+        mutating func removeRunning(_ process: Process, for id: ProxyID) -> Child? {
+            guard let existing = running[id],
+                  ObjectIdentifier(existing.process) == ObjectIdentifier(process) else { return nil }
+            return running.removeValue(forKey: id)
+        }
+    }
+
+    private nonisolated let registry = Mutex(Registry())
+    private nonisolated let wakeTask = Mutex<Task<Void, Never>?>(nil)
     private var entries: [ProxyID: ManagedEntry] = [:]
     private var listeners: [UUID: AsyncStream<[ProxyID: SSHTunnelState]>.Continuation] = [:]
-    private var wakeTask: Task<Void, Never>?
     private var nextGeneration: UInt64 = 1
+
+    private var shuttingDown: Bool { registry.withLock { $0.shuttingDown } }
 
     public init() {}
 
     deinit {
-        wakeTask?.cancel()
-        terminateAllSynchronously()
+        shutDownProcesses()
     }
 
     public func currentStates() -> [ProxyID: SSHTunnelState] {
-        entries.mapValues(\.state)
+        shuttingDown ? [:] : entries.mapValues(\.state)
     }
 
     public func stateStream() -> AsyncStream<[ProxyID: SSHTunnelState]> {
@@ -57,12 +95,14 @@ public actor SSHTunnelManager: SSHTunnelManaging {
     }
 
     private func startWakeObserverIfNeeded() {
-        guard wakeTask == nil else { return }
-        wakeTask = Task { [weak self] in
-            let notifications = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification)
-            for await _ in notifications {
-                if Task.isCancelled { break }
-                await self?.handleSystemWake()
+        wakeTask.withLock { task in
+            guard task == nil, !shuttingDown else { return }
+            task = Task { [weak self] in
+                let notifications = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification)
+                for await _ in notifications {
+                    if Task.isCancelled { break }
+                    await self?.handleSystemWake()
+                }
             }
         }
     }
@@ -71,23 +111,23 @@ public actor SSHTunnelManager: SSHTunnelManaging {
         // Give macOS networking a brief moment to reassociate Wi-Fi after wake.
         try? await Task.sleep(nanoseconds: 1_500_000_000)
         for (proxyID, entry) in entries {
+            guard !Task.isCancelled, !shuttingDown else { return }
             switch entry.state {
             case .reconnecting:
-                restartEntry(proxyID: proxyID)
-            case .connected(_, let localPort):
-                let alive = await Task.detached(priority: .utility) {
-                    Self.probeLoopbackTCP(port: localPort, timeoutMs: 300)
-                }.value
-                if !alive {
-                    restartEntry(proxyID: proxyID)
-                }
-            case .connecting, .stopped, .failed:
                 break
+            case .connected(_, let localPort):
+                if await Self.probe(port: localPort, timeoutMs: 300) { continue }
+            case .connecting, .stopped, .failed:
+                continue
             }
+            guard entries[proxyID]?.generation == entry.generation, entries[proxyID]?.state == entry.state else { continue }
+            launchEntry(proxyID: proxyID, config: entry.config, localPort: entry.localPort)
+            publish()
         }
     }
 
     public func reconcile(activeProxies: [ProxyEndpoint]) async {
+        guard !shuttingDown else { return }
         let desired = activeProxies.filter(\.isSSHTunnel)
         let desiredByID = Dictionary(uniqueKeysWithValues: desired.map { ($0.id, $0) })
 
@@ -118,16 +158,19 @@ public actor SSHTunnelManager: SSHTunnelManaging {
     }
 
     public func ensureConnected(_ proxy: ProxyEndpoint) async -> SSHTunnelState {
-        guard let ssh = proxy.sshTunnel else { return .stopped }
+        guard let ssh = proxy.sshTunnel, !shuttingDown else { return .stopped }
         startWakeObserverIfNeeded()
 
         if let existing = entries[proxy.id],
            existing.config == ssh,
            existing.localPort == proxy.port {
             if case .connected(_, let port) = existing.state {
-                let alive = await Task.detached(priority: .utility) {
-                    Self.probeLoopbackTCP(port: port, timeoutMs: 250)
-                }.value
+                let alive = await Self.probe(port: port, timeoutMs: 250)
+                guard !shuttingDown else { return .stopped }
+                guard entries[proxy.id]?.generation == existing.generation,
+                      entries[proxy.id]?.state == existing.state else {
+                    return await waitForInitialSettlement(proxyID: proxy.id)
+                }
                 if alive {
                     return existing.state
                 }
@@ -142,7 +185,7 @@ public actor SSHTunnelManager: SSHTunnelManaging {
     }
 
     public func restart(_ proxy: ProxyEndpoint) async {
-        guard let ssh = proxy.sshTunnel else { return }
+        guard let ssh = proxy.sshTunnel, !shuttingDown else { return }
         startWakeObserverIfNeeded()
         launchEntry(proxyID: proxy.id, config: ssh, localPort: proxy.port)
         publish()
@@ -161,27 +204,36 @@ public actor SSHTunnelManager: SSHTunnelManaging {
     }
 
     public nonisolated func terminateAllSynchronously() {
-        let processes = runningProcesses.withLock { map -> [Process] in
-            let all = Array(map.values)
-            map.removeAll()
-            return all
+        shutDownProcesses()
+        Task { [weak self] in await self?.stopAll() }
+    }
+
+    private nonisolated func shutDownProcesses() {
+        let processes = registry.withLock { registry -> [Process] in
+            registry.shuttingDown = true
+            // Keep both sets visible to concurrent quit calls until each exit is observed.
+            return registry.running.values.map(\.process) + registry.stopping.values
         }
-        for proc in processes where proc.isRunning {
-            proc.terminate()
+        wakeTask.withLock { $0?.cancel() }
+        for process in processes where process.isRunning { process.terminate() }
+        let deadline = ContinuousClock.now + .milliseconds(500)
+        while ContinuousClock.now < deadline && processes.contains(where: \.isRunning) {
+            usleep(10_000)
+        }
+        for process in processes where process.isRunning { Self.forceKill(process) }
+        let killDeadline = ContinuousClock.now + .milliseconds(150)
+        while ContinuousClock.now < killDeadline && processes.contains(where: \.isRunning) {
+            usleep(10_000)
         }
     }
 
     // MARK: - Supervisor
 
     private func waitForInitialSettlement(proxyID: ProxyID) async -> SSHTunnelState {
-        guard let entry = entries[proxyID] else { return .stopped }
-        switch entry.state {
-        case .connected, .failed, .stopped:
-            return entry.state
-        case .connecting, .reconnecting:
-            return await withCheckedContinuation { continuation in
-                entries[proxyID]?.waiters.append(continuation)
-            }
+        guard !shuttingDown, let entry = entries[proxyID] else { return .stopped }
+        guard case .connecting = entry.state else { return entry.state }
+        return await withCheckedContinuation { continuation in
+            entries[proxyID]?.waiters.append(continuation)
         }
     }
 
@@ -193,32 +245,15 @@ public actor SSHTunnelManager: SSHTunnelManaging {
         }
     }
 
-    private func restartEntry(proxyID: ProxyID) {
-        guard let entry = entries[proxyID] else { return }
-        launchEntry(proxyID: proxyID, config: entry.config, localPort: entry.localPort)
-        publish()
-    }
-
     private func launchEntry(proxyID: ProxyID, config: SSHTunnelConfig, localPort: UInt16) {
         stopInternal(proxyID: proxyID, removeEntry: false)
+        guard !shuttingDown else { return }
         let generation = nextGeneration
         nextGeneration &+= 1
 
-        var entry = ManagedEntry(
-            proxyID: proxyID,
-            config: config,
-            localPort: localPort,
-            state: .connecting,
-            task: nil,
-            generation: generation
-        )
+        var entry = ManagedEntry(config: config, localPort: localPort, generation: generation)
         entry.task = Task { [weak self] in
-            await self?.runSupervisorLoop(
-                proxyID: proxyID,
-                config: config,
-                localPort: localPort,
-                generation: generation
-            )
+            await self?.start(proxyID: proxyID, generation: generation)
         }
         entries[proxyID] = entry
     }
@@ -227,9 +262,9 @@ public actor SSHTunnelManager: SSHTunnelManaging {
         if let existing = entries[proxyID] {
             existing.task?.cancel()
             resolveWaiters(for: proxyID, state: .stopped)
-        }
-        if let proc = runningProcesses.withLock({ $0.removeValue(forKey: proxyID) }) {
-            Self.terminateProcess(proc)
+            if let child = registry.withLock({ $0.running[proxyID] }), child.generation == existing.generation {
+                stopChild(child.process, for: proxyID)
+            }
         }
         if removeEntry {
             entries.removeValue(forKey: proxyID)
@@ -241,22 +276,34 @@ public actor SSHTunnelManager: SSHTunnelManaging {
 
     private func setState(_ state: SSHTunnelState, for proxyID: ProxyID, generation: UInt64) {
         guard entries[proxyID]?.generation == generation else { return }
-        entries[proxyID]?.state = state
-        switch state {
-        case .connected, .failed, .stopped, .reconnecting:
-            resolveWaiters(for: proxyID, state: state)
-        case .connecting:
-            break
-        }
+        let result: SSHTunnelState = shuttingDown ? .stopped : state
+        entries[proxyID]?.state = result
+        resolveWaiters(for: proxyID, state: result)
         publish()
     }
 
-    private func runSupervisorLoop(
-        proxyID: ProxyID,
-        config: SSHTunnelConfig,
-        localPort: UInt16,
-        generation: UInt64
-    ) async {
+    private func stopChild(_ process: Process, for proxyID: ProxyID) {
+        let removed = registry.withLock { registry in
+            guard registry.removeRunning(process, for: proxyID) != nil else { return false }
+            registry.stopping[ObjectIdentifier(process)] = process
+            return true
+        }
+        guard removed, process.isRunning else { return }
+        process.terminate()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6) {
+            Self.forceKill(process)
+        }
+    }
+
+    private static func forceKill(_ process: Process) {
+        let pid = process.processIdentifier
+        if pid > 0 && process.isRunning { _ = Darwin.kill(pid, SIGKILL) }
+    }
+
+    private func start(proxyID: ProxyID, generation: UInt64) async {
+        guard !Task.isCancelled, !shuttingDown, let entry = entries[proxyID], entry.generation == generation else { return }
+        let config = entry.config
+        let localPort = entry.localPort
         let host = config.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
         let user = config.username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !host.isEmpty, config.remotePort > 0, !user.isEmpty, localPort > 0 else {
@@ -267,212 +314,159 @@ public actor SSHTunnelManager: SSHTunnelManaging {
         let rawKeyPath = config.identityFilePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let expandedKeyPath = rawKeyPath.isEmpty ? "" : (rawKeyPath as NSString).expandingTildeInPath
         if !expandedKeyPath.isEmpty && !FileManager.default.isReadableFile(atPath: expandedKeyPath) {
-            setState(.failed("无法读取私钥文件：\(rawKeyPath)"), for: proxyID, generation: generation)
+            setState(.failed("无法读取 SSH 私钥，请检查文件和访问权限"), for: proxyID, generation: generation)
             return
         }
 
-        var attempt = 0
-        while !Task.isCancelled && entries[proxyID]?.generation == generation {
-            // Allow a brief grace window for a just-terminated managed ssh process to release the port.
-            var portOccupied = false
-            for checkIndex in 0..<6 {
-                portOccupied = await Task.detached(priority: .utility) {
-                    Self.probeLoopbackTCP(port: localPort, timeoutMs: 150)
-                }.value
-                if !portOccupied || Task.isCancelled || entries[proxyID]?.generation != generation {
-                    break
-                }
-                if checkIndex < 5 {
-                    try? await Task.sleep(nanoseconds: 150_000_000)
-                }
-            }
-            if Task.isCancelled || entries[proxyID]?.generation != generation {
+        // Allow a just-terminated ssh process to release the port.
+        let grace = ContinuousClock.now + .milliseconds(900)
+        while await Self.probe(port: localPort, timeoutMs: 150) {
+            guard !Task.isCancelled, entries[proxyID]?.generation == generation else { return }
+            guard ContinuousClock.now < grace else {
+                setState(.failed("本地端口已被占用，请更换端口"), for: proxyID, generation: generation)
                 return
             }
-            if portOccupied {
-                setState(
-                    .failed("本地端口 127.0.0.1:\(localPort) 已被其他进程占用，请更换端口"),
-                    for: proxyID,
-                    generation: generation
-                )
+            try? await Task.sleep(until: min(grace, .now + .milliseconds(150)), clock: .continuous)
+        }
+        guard !Task.isCancelled, entries[proxyID]?.generation == generation else { return }
+
+        let child = Child(generation: generation)
+        let process = child.process
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+        var args = [
+            "-N",
+            "-T",
+            "-D", "127.0.0.1:\(localPort)",
+            "-p", String(config.remotePort),
+            "-o", "BatchMode=yes",
+            "-o", "ExitOnForwardFailure=yes",
+            "-o", "ServerAliveInterval=\(max(5, config.serverAliveInterval))",
+            "-o", "ServerAliveCountMax=3",
+            "-o", "ConnectTimeout=10",
+            "-o", "StrictHostKeyChecking=accept-new",
+            "-o", "LogLevel=ERROR",
+        ]
+        if !expandedKeyPath.isEmpty {
+            args.append(contentsOf: ["-i", expandedKeyPath, "-o", "IdentitiesOnly=yes"])
+        }
+        args.append("\(user)@\(host)")
+        process.arguments = args
+
+        let pipe = Pipe()
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = pipe
+        let reader = pipe.fileHandleForReading
+        reader.readabilityHandler = { [weak child] handle in
+            guard let child else {
+                handle.readabilityHandler = nil
                 return
             }
+            child.readAvailableStderr(handle)
+        }
+        process.terminationHandler = { [weak self, weak child] terminated in
+            reader.readabilityHandler = nil
+            child?.readAvailableStderr(reader)
+            Task { await self?.didExit(terminated, for: proxyID) }
+        }
 
-            if attempt == 0 {
-                setState(.connecting, for: proxyID, generation: generation)
-            }
-
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
-            var args = [
-                "-N",
-                "-T",
-                "-D", "127.0.0.1:\(localPort)",
-                "-p", String(config.remotePort),
-                "-o", "BatchMode=yes",
-                "-o", "ExitOnForwardFailure=yes",
-                "-o", "ServerAliveInterval=\(max(5, config.serverAliveInterval))",
-                "-o", "ServerAliveCountMax=3",
-                "-o", "ConnectTimeout=10",
-                "-o", "StrictHostKeyChecking=accept-new",
-                "-o", "LogLevel=ERROR",
-            ]
-            if !expandedKeyPath.isEmpty {
-                args.append(contentsOf: ["-i", expandedKeyPath, "-o", "IdentitiesOnly=yes"])
-            }
-            args.append("\(user)@\(host)")
-            process.arguments = args
-
-            let stderrPipe = Pipe()
-            process.standardInput = FileHandle.nullDevice
-            process.standardOutput = FileHandle.nullDevice
-            process.standardError = stderrPipe
-
-            let stderrBuffer = Mutex<Data>(Data())
-            stderrPipe.fileHandleForReading.readabilityHandler = { handle in
-                let chunk = handle.availableData
-                guard !chunk.isEmpty else { return }
-                stderrBuffer.withLock { data in
-                    if data.count < 8192 {
-                        data.append(chunk.prefix(8192 - data.count))
-                    }
-                }
-            }
-
-            let exitContinuationBox = Mutex<CheckedContinuation<Int32, Never>?>(nil)
-            let exitStatusBox = Mutex<Int32?>(nil)
-            process.terminationHandler = { terminated in
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                let remaining = (try? stderrPipe.fileHandleForReading.readToEnd()) ?? Data()
-                if !remaining.isEmpty {
-                    stderrBuffer.withLock { data in
-                        if data.count < 8192 {
-                            data.append(remaining.prefix(8192 - data.count))
-                        }
-                    }
-                }
-                let status = terminated.terminationStatus
-                let continuation = exitContinuationBox.withLock { box -> CheckedContinuation<Int32, Never>? in
-                    exitStatusBox.withLock { $0 = status }
-                    let c = box
-                    box = nil
-                    return c
-                }
-                continuation?.resume(returning: status)
-            }
-
-            do {
+        do {
+            // Quit must either prevent this launch or see the registered process.
+            let launched = try registry.withLock { registry in
+                guard !registry.shuttingDown else { return false }
                 try process.run()
-            } catch {
-                stderrPipe.fileHandleForReading.readabilityHandler = nil
-                setState(.failed("无法启动 /usr/bin/ssh：\(error.localizedDescription)"), for: proxyID, generation: generation)
+                registry.running[proxyID] = child
+                return true
+            }
+            guard launched else {
+                reader.readabilityHandler = nil
+                setState(.stopped, for: proxyID, generation: generation)
                 return
             }
-
-            runningProcesses.withLock { $0[proxyID] = process }
-            let pid = process.processIdentifier
-
-            // Poll for local SOCKS5 port readiness while process stays alive.
-            var becameReady = false
-            let deadline = Date().addingTimeInterval(15)
-            while Date() < deadline && !Task.isCancelled && process.isRunning {
-                let open = await Task.detached(priority: .utility) {
-                    Self.probeLoopbackTCP(port: localPort, timeoutMs: 250)
-                }.value
-                if open && process.isRunning {
-                    becameReady = true
-                    break
-                }
-                try? await Task.sleep(nanoseconds: 250_000_000)
-            }
-
-            if Task.isCancelled || entries[proxyID]?.generation != generation {
-                if runningProcesses.withLock({ $0.removeValue(forKey: proxyID) }) != nil {
-                    Self.terminateProcess(process)
-                }
-                return
-            }
-
-            if becameReady {
-                attempt = 0
-                setState(.connected(pid: pid, localPort: localPort), for: proxyID, generation: generation)
-            }
-
-            // Wait for ssh process exit (cancellable).
-            let exitStatus: Int32 = await withTaskCancellationHandler {
-                await withCheckedContinuation { continuation in
-                    let alreadyExited = exitContinuationBox.withLock { box -> Int32? in
-                        if let status = exitStatusBox.withLock({ $0 }) {
-                            return status
-                        }
-                        box = continuation
-                        return nil
-                    }
-                    if let alreadyExited {
-                        continuation.resume(returning: alreadyExited)
-                    }
-                }
-            } onCancel: {
-                Self.terminateProcess(process)
-            }
-
-            runningProcesses.withLock { map in
-                if map[proxyID] === process {
-                    map.removeValue(forKey: proxyID)
-                }
-            }
-
-            if Task.isCancelled || entries[proxyID]?.generation != generation {
-                return
-            }
-
-            let rawErr = stderrBuffer.withLock { String(decoding: $0, as: UTF8.self) }
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            let errSummary = Self.summarizeStderr(rawErr, exitStatus: exitStatus)
-
-            // Non-transient authentication/key errors fail immediately instead of busy-looping.
-            if Self.isPermanentAuthFailure(rawErr) {
-                setState(.failed(errSummary), for: proxyID, generation: generation)
-                return
-            }
-
-            attempt += 1
-            setState(.reconnecting(attempt: attempt, lastError: errSummary), for: proxyID, generation: generation)
-
-            let delaySeconds = min(30, 1 << min(attempt, 5))
-            try? await Task.sleep(nanoseconds: UInt64(delaySeconds) * 1_000_000_000)
+        } catch {
+            reader.readabilityHandler = nil
+            setState(.failed("无法启动 SSH，请检查程序和执行权限"), for: proxyID, generation: generation)
+            return
         }
-    }
 
-    private static func summarizeStderr(_ stderr: String, exitStatus: Int32) -> String {
-        let lines = stderr
-            .split(whereSeparator: \.isNewline)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if let last = lines.last {
-            return String(last.prefix(180))
+        let deadline = ContinuousClock.now + .seconds(15)
+        while process.isRunning && ContinuousClock.now < deadline && !Task.isCancelled {
+            let open = await Self.probe(port: localPort, timeoutMs: 250)
+            guard !Task.isCancelled, entries[proxyID]?.generation == generation else { break }
+            if open && process.isRunning && ContinuousClock.now <= deadline {
+                setState(.connected(pid: process.processIdentifier, localPort: localPort), for: proxyID, generation: generation)
+                return
+            }
+            try? await Task.sleep(until: min(deadline, .now + .milliseconds(250)), clock: .continuous)
         }
-        return "SSH 进程已退出（状态码 \(exitStatus)）"
-    }
-
-    private static func isPermanentAuthFailure(_ stderr: String) -> Bool {
-        let lower = stderr.lowercased()
-        return lower.contains("permission denied (publickey")
-            || lower.contains("bad permissions")
-            || lower.contains("invalid format")
-            || lower.contains("no such file or directory")
-            || lower.contains("address already in use")
-    }
-
-    private static func terminateProcess(_ process: Process) {
+        if Task.isCancelled || entries[proxyID]?.generation != generation {
+            stopChild(process, for: proxyID)
+            return
+        }
+        // didExit settles early exits. A live but unready child must not hold waiters indefinitely.
         guard process.isRunning else { return }
-        let pid = process.processIdentifier
-        process.terminate()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6) {
-            if process.isRunning && pid > 0 {
-                _ = Darwin.kill(pid, SIGKILL)
-            }
+        stopChild(process, for: proxyID)
+        setState(.failed("SSH 启动超时，15 秒内未监听本地端口"), for: proxyID, generation: generation)
+    }
+
+    private func didExit(_ process: Process, for proxyID: ProxyID) {
+        let child = registry.withLock { registry in
+            registry.stopping[ObjectIdentifier(process)] = nil
+            return registry.removeRunning(process, for: proxyID)
         }
+        guard let child, let entry = entries[proxyID], entry.generation == child.generation else { return }
+        entry.task?.cancel()
+        let generation = child.generation
+        guard !shuttingDown else {
+            setState(.stopped, for: proxyID, generation: generation)
+            return
+        }
+
+        let stderr = child.stderr.withLock { String(decoding: $0, as: UTF8.self) }
+        let reason = Self.diagnostic(stderr, exitStatus: process.terminationStatus)
+        if reason.permanent {
+            setState(.failed(reason.message), for: proxyID, generation: generation)
+            return
+        }
+
+        let attempt: Int
+        if case .reconnecting(let previous, _) = entry.state {
+            attempt = previous + 1
+        } else {
+            attempt = 1
+        }
+        setState(.reconnecting(attempt: attempt, lastError: reason.message), for: proxyID, generation: generation)
+        let delaySeconds = min(30, 1 << min(attempt, 5))
+        entries[proxyID]?.task = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(delaySeconds))
+            guard !Task.isCancelled else { return }
+            await self?.start(proxyID: proxyID, generation: generation)
+        }
+    }
+
+    private static func diagnostic(_ stderr: String, exitStatus: Int32) -> (message: String, permanent: Bool) {
+        let lower = stderr.lowercased()
+        if lower.contains("host key verification failed") || lower.contains("remote host identification has changed") {
+            return ("SSH 主机密钥验证失败，请核对服务器指纹", true)
+        }
+        if lower.contains("bad permissions") || lower.contains("invalid format") || lower.contains("no such file or directory") {
+            return ("SSH 私钥不可用，请检查文件、格式和权限", true)
+        }
+        if lower.contains("permission denied") { return ("SSH 认证失败，请检查用户名和私钥", true) }
+        if lower.contains("address already in use") { return ("本地端口已被占用，请更换端口", true) }
+        if lower.contains("could not resolve hostname") { return ("SSH 主机名解析失败", false) }
+        if lower.contains("connection refused") { return ("SSH 服务器拒绝连接", false) }
+        if lower.contains("timed out") || lower.contains("timeout") { return ("SSH 连接超时", false) }
+        if lower.contains("broken pipe") || lower.contains("client_loop") || lower.contains("reset by peer") {
+            return ("SSH 连接中断", false)
+        }
+        return ("SSH 进程已退出（状态码 \(exitStatus)）", false)
+    }
+
+    private static func probe(port: UInt16, timeoutMs: Int32) async -> Bool {
+        await Task.detached(priority: .utility) {
+            Self.probeLoopbackTCP(port: port, timeoutMs: timeoutMs)
+        }.value
     }
 
     /// Lightweight non-blocking loopback TCP connect probe to detect when `ssh -D` binds 127.0.0.1:<port>.
@@ -485,9 +479,7 @@ public actor SSHTunnelManager: SSHTunnelManaging {
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
 
         let flags = Darwin.fcntl(fd, F_GETFL, 0)
-        if flags >= 0 {
-            _ = Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK)
-        }
+        guard flags >= 0, Darwin.fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0 else { return false }
 
         var addr = sockaddr_in()
         addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)

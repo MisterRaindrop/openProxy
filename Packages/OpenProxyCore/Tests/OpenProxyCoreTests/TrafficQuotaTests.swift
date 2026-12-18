@@ -268,7 +268,8 @@ struct TrafficQuotaTests {
         let bypassed = ledger.merge(snapshot: sample, proxies: endpoints, now: later, calendar: calendar)
         #expect(bypassed.isEmpty)
         #expect(ledger.baseline(for: total, now: later, calendar: calendar) == ProxyTrafficBaseline(
-            proxyID: total.id, periodKey: "2026-12-01", bytesUp: 40, bytesDown: 60, flowCount: 2, isQuotaBypassed: true
+            proxyID: total.id, periodKey: "2026-12-01", bytesUp: 40, bytesDown: 60, flowCount: 2,
+            isQuotaBypassed: true, validUntil: date(2027, 1, 1)
         ))
         ledger.setBypassed(false, for: total, now: later, calendar: calendar)
         let restored = ledger.merge(snapshot: sample, proxies: endpoints, now: later, calendar: calendar)
@@ -295,11 +296,42 @@ struct TrafficQuotaTests {
         let increment = snapshot(for: endpoint, sessionID: session, up: 12, down: 25, flows: 3)
         ledger.merge(snapshot: increment, proxies: [endpoint], now: now, calendar: calendar)
         #expect(ledger.baseline(for: endpoint, now: now, calendar: calendar) == ProxyTrafficBaseline(
-            proxyID: endpoint.id, periodKey: empty.periodKey, bytesUp: 2, bytesDown: 5, flowCount: 1
+            proxyID: endpoint.id, periodKey: empty.periodKey, bytesUp: 2, bytesDown: 5, flowCount: 1,
+            validUntil: date(2027, 1, 1)
         ))
         let apps = ledger.summary(for: endpoint, now: now, calendar: calendar).apps
         #expect(apps["exec:/usr/bin/git"]?.totalBytes == 7)
         #expect(apps["exec:/usr/bin/git"]?.flowCount == 1)
+    }
+
+    @Test("Baselines separate the requested session counters from period totals and expire at local reset")
+    func sessionBaseline() {
+        let endpoint = proxy(ProxyQuotaPolicy(isEnabled: true, resetDayOfMonth: 15))
+        let previous = snapshot(for: endpoint, sessionID: UUID(), up: 11, down: 17, flows: 1)
+        let current = snapshot(for: endpoint, sessionID: UUID(), up: 13, down: 19, flows: 2)
+        var ledger = TrafficLedger()
+        ledger.merge(snapshot: previous, proxies: [endpoint], now: now, calendar: calendar)
+        ledger.merge(snapshot: current, proxies: [endpoint], now: now, calendar: calendar)
+        ledger.setBypassed(true, for: endpoint, now: now, calendar: calendar)
+
+        let baseline = ledger.baseline(for: endpoint, sessionID: current.sessionID, now: now, calendar: calendar)
+        #expect(baseline == ProxyTrafficBaseline(
+            proxyID: endpoint.id, periodKey: "2026-11-15", bytesUp: 24, bytesDown: 36, flowCount: 3,
+            isQuotaBypassed: true, sessionID: current.sessionID, sessionWatermarkUp: 13, sessionWatermarkDown: 19,
+            validUntil: date(2026, 12, 15)
+        ))
+        let freshID = UUID()
+        let fresh = ledger.baseline(for: endpoint, sessionID: freshID, now: now, calendar: calendar)
+        #expect(fresh.sessionID == freshID)
+        #expect(fresh.sessionWatermarkUp == 0 && fresh.sessionWatermarkDown == 0)
+
+        let next = ledger.baseline(
+            for: endpoint, sessionID: current.sessionID, now: date(2026, 12, 15), calendar: calendar
+        )
+        #expect(next == ProxyTrafficBaseline(
+            proxyID: endpoint.id, periodKey: "2026-12-15", sessionID: current.sessionID,
+            sessionWatermarkUp: 13, sessionWatermarkDown: 19, validUntil: date(2027, 1, 15)
+        ))
     }
 
     @Test("A custom reset day expires the bypass and only bills new traffic to the next period")
@@ -355,7 +387,51 @@ struct TrafficQuotaTests {
         #expect(ledger == TrafficLedger())
     }
 
-    @Test("Watermarks expire after seven days and retain the newest 64 sessions")
+    @Test("Replaying 65 proxies adds no traffic even after a week without samples in the same session")
+    func largeSessionReplay() {
+        let endpoints = (0..<65).map { _ in proxy() }
+        let sample = TrafficUsageSnapshot(
+            sessionID: UUID(),
+            proxies: endpoints.map { ProxySessionTraffic(proxyID: $0.id, bytesUp: 10, bytesDown: 20, flowCount: 2) }
+        )
+        var ledger = TrafficLedger()
+        ledger.merge(snapshot: sample, proxies: endpoints, now: now, calendar: calendar)
+        let initial = ledger.entries
+        #expect(initial.count == 65)
+        #expect(initial.values.allSatisfy { $0.totalBytes == 30 })
+        ledger.merge(snapshot: sample, proxies: endpoints, now: now, calendar: calendar)
+        #expect(ledger.entries == initial)
+
+        let later = date(2026, 12, 22)
+        let idle = TrafficUsageSnapshot(sessionID: sample.sessionID)
+        ledger.merge(snapshot: idle, proxies: endpoints, now: later, calendar: calendar)
+        #expect(ledger.sessionWatermarks.count == 65)
+        ledger.merge(snapshot: sample, proxies: endpoints, now: later, calendar: calendar)
+        #expect(ledger.entries == initial)
+    }
+
+    @Test("The cap scales with the proxy count and only evicts other sessions when the list shrinks")
+    func activeSessionRetention() {
+        let endpoints = (0..<65).map { _ in proxy() }
+        let counters = endpoints.map { ProxySessionTraffic(proxyID: $0.id, bytesUp: 1) }
+        let first = TrafficUsageSnapshot(sessionID: UUID(), proxies: counters)
+        var ledger = TrafficLedger()
+        ledger.merge(snapshot: first, proxies: endpoints, now: now, calendar: calendar)
+        let later = now.addingTimeInterval(60)
+        for _ in 0..<3 {
+            let other = TrafficUsageSnapshot(sessionID: UUID(), proxies: counters)
+            ledger.merge(snapshot: other, proxies: endpoints, now: later, calendar: calendar)
+        }
+        #expect(ledger.sessionWatermarks.count == 260)
+        let partial = TrafficUsageSnapshot(sessionID: first.sessionID)
+        ledger.merge(snapshot: partial, proxies: [endpoints[0]], now: later, calendar: calendar)
+        #expect(ledger.sessionWatermarks.count == 256)
+        let initial = ledger.entries
+        ledger.merge(snapshot: first, proxies: endpoints, now: later, calendar: calendar)
+        #expect(ledger.entries == initial)
+    }
+
+    @Test("Past sessions expire after seven days and the newest 256 watermarks are retained")
     func watermarkRetention() {
         let endpoint = proxy()
         var ledger = TrafficLedger()
@@ -368,13 +444,13 @@ struct TrafficQuotaTests {
         #expect(ledger.sessionWatermarks.count == 1)
         #expect(ledger.sessionWatermarks.values.first?.updatedAt == cutoff)
 
-        for offset in 0...64 {
+        for offset in 0...256 {
             let sample = snapshot(for: endpoint, sessionID: UUID(), up: 1, down: 1, flows: 1)
             ledger.merge(snapshot: sample, proxies: [endpoint], now: now.addingTimeInterval(Double(offset)), calendar: calendar)
         }
         let timestamps = ledger.sessionWatermarks.values.map(\.updatedAt)
-        #expect(timestamps.count == 64)
+        #expect(timestamps.count == 256)
         #expect(timestamps.min() == now.addingTimeInterval(1))
-        #expect(timestamps.max() == now.addingTimeInterval(64))
+        #expect(timestamps.max() == now.addingTimeInterval(256))
     }
 }

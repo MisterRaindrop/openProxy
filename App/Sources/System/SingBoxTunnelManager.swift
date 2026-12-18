@@ -14,7 +14,8 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         var waiters: [CheckedContinuation<SSHTunnelState, Never>] = []
 
         func matches(_ other: ProxyEndpoint) -> Bool {
-            proxy.port == other.port && proxy.hysteria2 == other.hysteria2
+            proxy.port == other.port && proxy.credentialKey == other.credentialKey
+                && proxy.hysteria2 == other.hysteria2
                 && proxy.vlessReality == other.vlessReality
         }
     }
@@ -50,6 +51,7 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         var stopping: [ObjectIdentifier: Child] = [:]
     }
 
+    private let credentials: (any CredentialStoring)?
     private nonisolated let registry = Mutex(Registry())
     private nonisolated let wakeTask = Mutex<Task<Void, Never>?>(nil)
     private var entries: [ProxyID: ManagedEntry] = [:]
@@ -61,7 +63,8 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         shuttingDown ? [:] : entries.mapValues(\.state)
     }
 
-    public init() {
+    public init(credentials: (any CredentialStoring)? = nil) {
+        self.credentials = credentials
         let wakes = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification)
         wakeTask.withLock { task in
             task = Task { [weak self] in
@@ -292,9 +295,10 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         guard !Task.isCancelled, entries[id]?.generation == generation else { return }
         let config: Data
         do {
-            config = try Self.configuration(for: proxy)
+            config = try configuration(for: proxy)
         } catch {
-            setState(.failed(error.localizedDescription), for: id)
+            let reason = (error as? InvalidConfig)?.errorDescription ?? "sing-box 配置校验失败"
+            setState(.failed(reason), for: id)
             return
         }
         guard let binary = await resolvedBinaryPath() else {
@@ -308,7 +312,7 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         while await Self.probe(port: proxy.port, timeoutMs: 150) {
             guard !Task.isCancelled, entries[id]?.generation == generation else { return }
             guard ContinuousClock.now < grace else {
-                setState(.failed("本地端口 127.0.0.1:\(proxy.port) 已被其他进程占用，请更换端口"), for: id)
+                setState(.failed("本地端口已被占用，请更换端口"), for: id)
                 return
             }
             try? await Task.sleep(until: min(grace, .now + .milliseconds(150)), clock: .continuous)
@@ -358,7 +362,7 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
             }
         } catch {
             reader.readabilityHandler = nil
-            setState(.failed("无法启动 sing-box：\(error.localizedDescription)"), for: id)
+            setState(.failed("无法启动 sing-box，请检查程序和配置文件权限"), for: id)
             return
         }
 
@@ -377,7 +381,7 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         guard process.isRunning, entries[id]?.generation == generation else { return }
         stopChild(proxyID: id)
         let reason = Self.diagnostic(child, proxy: proxy, fallback: "sing-box 启动超时，5 秒内未监听本地端口")
-        setState(.failed(reason), for: id)
+        setState(.failed(reason.message), for: id)
     }
 
     private func didExit(_ process: Process, proxyID id: ProxyID) {
@@ -394,8 +398,8 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         let reason = Self.diagnostic(
             child, proxy: entry.proxy, fallback: "sing-box 进程已退出（状态码 \(process.terminationStatus)）"
         )
-        if child.stderr.withLock({ Self.isPermanentFailure($0) }) {
-            setState(.failed(reason), for: id)
+        if reason.permanent {
+            setState(.failed(reason.message), for: id)
             return
         }
 
@@ -405,7 +409,7 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         } else {
             attempt = 1
         }
-        setState(.reconnecting(attempt: attempt, lastError: reason), for: id)
+        setState(.reconnecting(attempt: attempt, lastError: reason.message), for: id)
         let delays = [2, 4, 8, 15, 30]
         let seconds = delays[min(attempt, delays.count) - 1]
         let proxy = entry.proxy
@@ -417,25 +421,35 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         }
     }
 
-    private static func isPermanentFailure(_ stderr: String) -> Bool {
-        let lower = stderr.lowercased().replacingOccurrences(of: "_", with: " ")
-        return [
-            "decode config", "parse config", "read config", "invalid configuration", "unknown field",
-            "invalid uuid", "invalid public key", "invalid short id", "decode short id", "unsupported flow",
-            "unknown fingerprint", "address already in use", "permission denied",
-        ].contains(where: lower.contains)
-    }
-
-    private static func diagnostic(_ child: Child, proxy: ProxyEndpoint, fallback: String) -> String {
-        var message = child.stderr.withLock { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-        message = message.replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
-        let vless = proxy.vlessReality
-        for secret in [proxy.hysteria2?.password, vless?.uuid, vless?.publicKey, vless?.shortID].compactMap({ $0 })
-            where !secret.isEmpty {
-            message = message.replacingOccurrences(of: secret, with: "***")
+    // stderr may contain transformed credentials. Only return fixed messages or the caller's safe fallback.
+    private static func diagnostic(
+        _ child: Child, proxy: ProxyEndpoint, fallback: String
+    ) -> (message: String, permanent: Bool) {
+        let lower = child.stderr.withLock { $0 }.lowercased()
+            .replacingOccurrences(of: "\u{1B}\\[[0-9;]*m", with: "", options: .regularExpression)
+            .replacingOccurrences(of: "_", with: " ")
+        if lower.contains("invalid uuid") { return ("VLESS UUID 格式无效", true) }
+        if lower.contains("invalid public key") { return ("REALITY 公钥格式无效", true) }
+        if lower.contains("invalid short id") || lower.contains("decode short id") {
+            return ("REALITY 短 ID 格式无效", true)
         }
-        guard let last = message.split(whereSeparator: \.isNewline).last else { return fallback }
-        return String(last.prefix(180))
+        if lower.contains("address already in use") { return ("本地端口已被占用，请更换端口", true) }
+        if lower.contains("permission denied") { return ("sing-box 权限不足", true) }
+        if [
+            "decode config", "parse config", "read config", "invalid configuration", "unknown field",
+            "unsupported flow", "unknown fingerprint",
+        ].contains(where: lower.contains) {
+            return ("sing-box 配置校验失败", true)
+        }
+        if lower.contains("connection refused") { return ("远端拒绝连接", false) }
+        if lower.contains("timeout") || lower.contains("timed out") || lower.contains("deadline") {
+            return ("远端连接超时", false)
+        }
+        if lower.contains("reset by peer") { return ("远端连接中断", false) }
+        if lower.contains("tls") || lower.contains("certificate") {
+            return (proxy.isVLESSReality ? "TLS 握手失败，请检查 REALITY 配置" : "TLS 握手失败，请检查证书", false)
+        }
+        return (fallback, false)
     }
 
     // MARK: - Configuration
@@ -444,13 +458,30 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         let errorDescription: String?
     }
 
-    private static func configuration(for proxy: ProxyEndpoint) throws -> Data {
+    private func managedSecrets(for proxy: ProxyEndpoint) -> ManagedTunnelSecrets {
+        guard let key = proxy.credentialKey, let raw = try? credentials?.loadPassword(forKey: key) else {
+            return ManagedTunnelSecrets()
+        }
+        if let secrets = try? JSONDecoder().decode(ManagedTunnelSecrets.self, from: Data(raw.utf8)) {
+            return secrets
+        }
+        // Older Keychain items contain just the protocol's password or UUID.
+        return proxy.isHysteria2 ? ManagedTunnelSecrets(hysteria2Password: raw) : ManagedTunnelSecrets(vlessUUID: raw)
+    }
+
+    private func configuration(for proxy: ProxyEndpoint) throws -> Data {
         func present(_ value: String) -> Bool {
             !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
+        func resolved(_ stored: String?, legacy: String) -> String {
+            if let stored, present(stored) { return stored }
+            return present(legacy) ? legacy : ""
+        }
         guard proxy.port > 0 else { throw InvalidConfig(errorDescription: "请设置有效的本地端口") }
+        let secrets = managedSecrets(for: proxy)
         var outbound: [String: Any]
-        if let hy2 = proxy.hysteria2 {
+        if var hy2 = proxy.hysteria2 {
+            hy2.password = resolved(secrets.hysteria2Password, legacy: hy2.password)
             guard present(hy2.serverHost), hy2.serverPort > 0, present(hy2.password) else {
                 throw InvalidConfig(errorDescription: "Hysteria 2 参数不完整，请检查主机、端口与密码")
             }
@@ -460,7 +491,10 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
                 "password": hy2.password, "up_mbps": hy2.upMbps, "down_mbps": hy2.downMbps,
                 "tls": ["enabled": true, "server_name": hy2.effectiveSNI, "insecure": hy2.insecureSkipVerify],
             ]
-        } else if let vless = proxy.vlessReality {
+        } else if var vless = proxy.vlessReality {
+            vless.uuid = resolved(secrets.vlessUUID, legacy: vless.uuid)
+            vless.publicKey = resolved(secrets.vlessPublicKey, legacy: vless.publicKey)
+            vless.shortID = resolved(secrets.vlessShortID, legacy: vless.shortID)
             guard present(vless.serverHost), vless.serverPort > 0, present(vless.uuid),
                   present(vless.publicKey), present(vless.sni) else {
                 throw InvalidConfig(errorDescription: "VLESS+REALITY 参数不完整，请检查主机、端口、UUID、公钥与 SNI")

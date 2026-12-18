@@ -6,14 +6,17 @@ private let usage = """
 Usage:
   openproxy-cli status
   openproxy-cli list-apps
-  openproxy-cli list-proxies
+  openproxy-cli list-proxies [--show-remote-hosts]
   openproxy-cli list-rules
   openproxy-cli traffic-stats
   openproxy-cli dry-run --app NAME --host HOST --port PORT --proto tcp|udp
   openproxy-cli export-sanitized
+  openproxy-cli export-redacted
   openproxy-cli --mcp
 
 Read-only CLI for querying the local OpenProxy configuration as JSON.
+list-proxies uses listing-local labels and hides non-loopback hosts by default.
+export-sanitized preserves routing targets for migration. Use export-redacted for public reports.
 traffic-stats reports saved current-period usage and the five busiest apps per proxy.
 Dry-run evaluates rules offline without opening network connections.
 --mcp runs a newline-delimited JSON-RPC 2.0 MCP server over stdio.
@@ -210,6 +213,43 @@ private func dryRunRequest(_ arguments: Object) throws -> DryRunRequest {
     return DryRunRequest(appName: app, host: host, port: port, transport: transport)
 }
 
+private func proxyListing(_ proxies: [ProxyEndpoint], showRemoteHosts: Bool) throws -> Data {
+    func listedHost(_ host: String, port: UInt16) -> String {
+        let host = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard validHost(host) else { return "[redacted]" }
+        let destination = DestinationClassifier.classify(
+            remoteIP: nil, remoteHostname: host, port: port, transport: .tcp
+        )
+        return showRemoteHosts || destination.scope == .loopback ? host : "[redacted]"
+    }
+
+    // Generated names can contain hosts. Keep fallback links without emitting names or UUIDs.
+    let labels = Dictionary(
+        proxies.enumerated().map { ($0.element.id, "proxy-\($0.offset + 1)") },
+        uniquingKeysWith: { first, _ in first }
+    )
+    let rows = proxies.map { proxy -> Object in
+        var entry: Object = [
+            "id": labels[proxy.id] as Any, "name": labels[proxy.id] as Any, "proto": proxy.proto.rawValue,
+            "host": listedHost(proxy.host, port: proxy.port), "port": proxy.port, "isDefault": proxy.isDefault,
+            "requiresAuth": proxy.requiresAuth, "isSSHTunnel": proxy.isSSHTunnel,
+            "isHysteria2": proxy.isHysteria2, "isVLESSReality": proxy.isVLESSReality
+        ]
+        if let host = proxy.managedRemoteHost, let port = proxy.managedRemotePort {
+            let remoteHost = listedHost(host, port: port)
+            entry["remoteHost"] = remoteHost
+            entry["remotePort"] = port
+            if proxy.isSSHTunnel {
+                entry["sshRemoteHost"] = remoteHost
+                entry["sshRemotePort"] = port
+            }
+        }
+        entry["fallbackProxyID"] = proxy.fallbackProxyID.flatMap { labels[$0] }
+        return entry
+    }
+    return try JSONSerialization.data(withJSONObject: rows, options: .sortedKeys)
+}
+
 private enum Command: String {
     case status
     case listApps = "list-apps"
@@ -218,8 +258,9 @@ private enum Command: String {
     case trafficStats = "traffic-stats"
     case dryRun = "dry-run"
     case exportSanitized = "export-sanitized"
+    case exportRedacted = "export-redacted"
 
-    func run(_ arguments: Object) throws -> Data {
+    func run(_ arguments: Object, showRemoteHosts: Bool = false) throws -> Data {
         guard self == .dryRun || arguments.isEmpty else { throw QueryError.invalidArguments }
         // Match ConfigStore's empty first-run configuration without creating any files.
         func config() throws -> RoutingConfig {
@@ -231,24 +272,7 @@ private enum Command: String {
         case .listApps:
             return try encodeJSON(config().appRules)
         case .listProxies:
-            // Only expose listing fields. An export resets consent and would misreport it here.
-            let proxies = try config().proxies.map { proxy -> Object in
-                var entry: Object = [
-                    "id": proxy.id.uuidString, "name": proxy.name, "proto": proxy.proto.rawValue,
-                    "host": proxy.host, "port": proxy.port, "isDefault": proxy.isDefault,
-                    "requiresAuth": proxy.requiresAuth, "isSSHTunnel": proxy.isSSHTunnel,
-                    "isHysteria2": proxy.isHysteria2, "isVLESSReality": proxy.isVLESSReality
-                ]
-                entry["remoteHost"] = proxy.managedRemoteHost
-                entry["remotePort"] = proxy.managedRemotePort
-                if let ssh = proxy.sshTunnel {
-                    entry["sshRemoteHost"] = ssh.remoteHost
-                    entry["sshRemotePort"] = ssh.remotePort
-                }
-                entry["fallbackProxyID"] = proxy.fallbackProxyID?.uuidString
-                return entry
-            }
-            return try JSONSerialization.data(withJSONObject: proxies, options: .sortedKeys)
+            return try proxyListing(config().proxies, showRemoteHosts: showRemoteHosts)
         case .listRules:
             return try encodeJSON(config().domainRules)
         case .trafficStats:
@@ -259,6 +283,8 @@ private enum Command: String {
             return try encodeJSON(DryRunEvaluator.evaluate(config: config(), request: request))
         case .exportSanitized:
             return try ConfigCodec.exportSanitizedJSON(config())
+        case .exportRedacted:
+            return try ConfigCodec.exportPrivacyRedactedJSON(config())
         }
     }
 }
@@ -375,6 +401,10 @@ private func runCLI(_ args: [String]) throws {
         return
     }
     guard let command = Command(rawValue: args[0]) else { throw QueryError.invalidArguments }
+    if command == .listProxies, args.dropFirst() == ["--show-remote-hosts"] {
+        try writeLine(command.run([:], showRemoteHosts: true))
+        return
+    }
     var options: Object = [:]
     var iterator = args.dropFirst().makeIterator()
     while let flag = iterator.next() {

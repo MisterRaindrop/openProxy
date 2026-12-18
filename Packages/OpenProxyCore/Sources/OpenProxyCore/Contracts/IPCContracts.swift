@@ -244,6 +244,10 @@ public struct ProxyTrafficBaseline: Codable, Sendable, Equatable, Hashable {
     public var bytesDown: UInt64
     public var flowCount: UInt64
     public var isQuotaBypassed: Bool
+    public var sessionID: UUID?
+    public var sessionWatermarkUp: UInt64
+    public var sessionWatermarkDown: UInt64
+    public var validUntil: Date?
 
     public init(
         proxyID: ProxyID,
@@ -251,7 +255,11 @@ public struct ProxyTrafficBaseline: Codable, Sendable, Equatable, Hashable {
         bytesUp: UInt64 = 0,
         bytesDown: UInt64 = 0,
         flowCount: UInt64 = 0,
-        isQuotaBypassed: Bool = false
+        isQuotaBypassed: Bool = false,
+        sessionID: UUID? = nil,
+        sessionWatermarkUp: UInt64 = 0,
+        sessionWatermarkDown: UInt64 = 0,
+        validUntil: Date? = nil
     ) {
         self.proxyID = proxyID
         self.periodKey = periodKey
@@ -259,6 +267,24 @@ public struct ProxyTrafficBaseline: Codable, Sendable, Equatable, Hashable {
         self.bytesDown = bytesDown
         self.flowCount = flowCount
         self.isQuotaBypassed = isQuotaBypassed
+        self.sessionID = sessionID
+        self.sessionWatermarkUp = sessionWatermarkUp
+        self.sessionWatermarkDown = sessionWatermarkDown
+        self.validUntil = validUntil
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        proxyID = try c.decode(ProxyID.self, forKey: .proxyID)
+        periodKey = try c.decode(String.self, forKey: .periodKey)
+        bytesUp = try c.decode(UInt64.self, forKey: .bytesUp)
+        bytesDown = try c.decode(UInt64.self, forKey: .bytesDown)
+        flowCount = try c.decode(UInt64.self, forKey: .flowCount)
+        isQuotaBypassed = try c.decode(Bool.self, forKey: .isQuotaBypassed)
+        sessionID = try c.decodeIfPresent(UUID.self, forKey: .sessionID)
+        sessionWatermarkUp = try c.decodeIfPresent(UInt64.self, forKey: .sessionWatermarkUp) ?? 0
+        sessionWatermarkDown = try c.decodeIfPresent(UInt64.self, forKey: .sessionWatermarkDown) ?? 0
+        validUntil = try c.decodeIfPresent(Date.self, forKey: .validUntil)
     }
 }
 

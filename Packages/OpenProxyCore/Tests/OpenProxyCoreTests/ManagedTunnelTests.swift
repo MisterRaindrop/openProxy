@@ -74,6 +74,82 @@ struct ManagedTunnelTests {
         #expect(normalized.fingerprint == "chrome" && normalized.flow.isEmpty)
     }
 
+    @Test("Hysteria 2 verifies certificates by default and honors an explicit opt-out")
+    func verificationDefaults() throws {
+        #expect(!Hysteria2Config(serverHost: "node.example").insecureSkipVerify)
+        let legacy = Data(#"{"serverHost":"node.example"}"#.utf8)
+        let decoded = try JSONDecoder().decode(Hysteria2Config.self, from: legacy)
+        #expect(!decoded.insecureSkipVerify)
+        let explicit = Data(#"{"serverHost":"node.example","insecureSkipVerify":true}"#.utf8)
+        let insecure = try JSONDecoder().decode(Hysteria2Config.self, from: explicit)
+        #expect(insecure.insecureSkipVerify)
+    }
+
+    @Test("Managed Keychain references never require local proxy authentication")
+    func managedCredentials() throws {
+        let secrets = ManagedTunnelSecrets(
+            hysteria2Password: hy2.hysteria2?.password, vlessUUID: vless.vlessReality?.uuid,
+            vlessPublicKey: vless.vlessReality?.publicKey, vlessShortID: vless.vlessReality?.shortID
+        )
+        let data = try JSONEncoder().encode(secrets)
+        #expect(try JSONDecoder().decode(ManagedTunnelSecrets.self, from: data) == secrets)
+        for var proxy in [hy2, vless, ssh] {
+            proxy.credentialKey = "openproxy.proxy.\(proxy.id.uuidString)"
+            #expect(!proxy.requiresAuth)
+            #expect(proxy.hasEmbeddedManagedSecrets == proxy.isSingBoxTunnel)
+            let stored = proxy.strippingSingBoxSecrets()
+            #expect(!stored.hasEmbeddedManagedSecrets)
+            #expect(!stored.requiresAuth)
+            #expect(stored.credentialKey == proxy.credentialKey)
+            #expect(stored.sshTunnel == proxy.sshTunnel)
+            #expect(stored.hysteria2?.sni == proxy.hysteria2?.sni)
+            #expect(stored.vlessReality?.sni == proxy.vlessReality?.sni)
+        }
+    }
+
+    @Test("Extension configuration keeps managed endpoints and ordinary proxy auth without tunnel secrets")
+    func extensionRedaction() throws {
+        let ordinary = ProxyEndpoint(
+            name: "Ordinary", proto: .httpConnect, host: "proxy.example", port: 3128,
+            username: "proxy-user", credentialKey: "proxy-ref", allowPlaintextRemoteAuth: true
+        )
+        var managed = [hy2, vless, ssh]
+        managed[0].fallbackProxyID = ordinary.id
+        managed[1].quotaPolicy = ProxyQuotaPolicy(isEnabled: true)
+        managed[2].sshTunnel?.identityFilePath = "/private/id_ed25519"
+        for index in managed.indices {
+            managed[index].username = "legacy-user"
+            managed[index].credentialKey = "managed-ref"
+            #expect(!managed[index].requiresAuth)
+        }
+        let config = RoutingConfig(proxies: managed + [ordinary])
+        let redacted = config.redactedForExtension()
+        let json = String(decoding: try ConfigCodec.encode(redacted), as: UTF8.self)
+        for value in [
+            "test-password", "test-uuid", "test-key", "ab12cd34", "tls.example", "cover.example",
+            "alice", "id_ed25519", "legacy-user", "managed-ref"
+        ] {
+            #expect(!json.contains(value))
+        }
+        for original in managed {
+            let proxy = try #require(redacted.proxy(id: original.id))
+            #expect(proxy.host == original.host && proxy.port == original.port && proxy.proto == original.proto)
+            #expect(proxy.managedRemoteHost == original.managedRemoteHost)
+            #expect(proxy.managedRemotePort == original.managedRemotePort)
+            #expect(proxy.fallbackProxyID == original.fallbackProxyID)
+            #expect(proxy.quotaPolicy == original.quotaPolicy)
+            #expect(proxy.credentialKey == nil && proxy.username == nil)
+            #expect(!proxy.hasEmbeddedManagedSecrets && !proxy.requiresAuth)
+        }
+        #expect(redacted.proxies[0].hysteria2?.sni == "")
+        #expect(redacted.proxies[1].vlessReality?.sni == "")
+        #expect(redacted.proxies[2].sshTunnel?.username == "")
+        #expect(redacted.proxies[2].sshTunnel?.identityFilePath == "")
+        #expect(ordinary.requiresAuth)
+        #expect(redacted.proxy(id: ordinary.id) == ordinary)
+        #expect(config.proxies[0].hasEmbeddedManagedSecrets)
+    }
+
     @Test("Sanitized JSON removes tunnel credentials and preserves the server, port and SNI")
     func sanitizedExport() throws {
         let config = RoutingConfig(proxies: [hy2, vless])
@@ -91,7 +167,61 @@ struct ManagedTunnelTests {
         #expect(sanitized == expected)
     }
 
-    @Test("Remote DNS names and IP literals bypass a matching app rule", arguments: [TransportProtocol.tcp, .udp])
+    @Test("Public reports redact proxy details, rule targets and nested profiles")
+    func privacyExport() throws {
+        let remote = ProxyEndpoint(
+            name: "Office proxy", proto: .httpConnect, host: "office.example", port: 8080,
+            username: "remote-user", credentialKey: "private-ref", allowPlaintextRemoteAuth: true
+        )
+        var tunnel = ssh
+        tunnel.sshTunnel?.identityFilePath = "/Users/alice/.ssh/id_test"
+        let app = AppRule(
+            displayName: "Work tool",
+            target: .executablePath(path: "/Users/alice/bin/tool", signingIdentifier: "test.work"),
+            outlet: .proxy(hy2.id), isCustomPath: true
+        )
+        let nestedApp = AppRule(
+            displayName: "Private browser",
+            target: .bundlePrefix(bundlePath: "/opt/Personal.app", bundleIdentifier: "test.personal", signingIdentifier: nil),
+            outlet: .proxy(vless.id), isCustomPath: true
+        )
+        let domain = DomainRule(name: "Work sites", hostPatterns: ["*.internal.example"], outlet: .proxy(remote.id))
+        let profile = RoutingProfile(
+            name: "Private profile", ssidTriggers: ["Office Wi-Fi"], appRules: [nestedApp], domainRules: [domain]
+        )
+        let config = RoutingConfig(
+            proxies: [hy2, vless, tunnel, remote], appRules: [app], domainRules: [domain], profiles: [profile],
+            activeProfileID: profile.id, bypassedLocalProxyTargets: [
+                .executablePath(path: "/opt/custom-proxy", signingIdentifier: nil)
+            ]
+        )
+        let data = try ConfigCodec.exportPrivacyRedactedJSON(config)
+        let json = String(decoding: data, as: UTF8.self)
+        for value in config.proxies.map(\.name) + [
+            "hy2.example", "vless.example", "ssh.example", "office.example", "tls.example", "cover.example",
+            "test-password", "test-uuid", "test-key", "ab12cd34", "remote-user", "private-ref", "alice", "id_test",
+            "Work tool", "test.work", "Private browser", "Personal.app", "test.personal", "custom-proxy",
+            "Work sites", "internal.example", "Private profile", "Office Wi-Fi"
+        ] {
+            #expect(!json.contains(value))
+        }
+        let redacted = try ConfigCodec.decode(data)
+        #expect(redacted.proxies.map(\.id) == config.proxies.map(\.id))
+        #expect(redacted.proxies.allSatisfy { !$0.allowPlaintextRemoteAuth && !$0.hasEmbeddedManagedSecrets })
+        #expect(redacted.appRules.first?.outlet == app.outlet)
+        #expect(redacted.domainRules.isEmpty)
+        let nested = try #require(redacted.profiles.first)
+        #expect(nested.domainRules.isEmpty && nested.ssidTriggers.isEmpty)
+        #expect(nested.appRules.first?.outlet == nestedApp.outlet)
+
+        let migration = try ConfigCodec.decode(ConfigCodec.exportSanitizedJSON(config))
+        #expect(migration.profiles[0].ssidTriggers.isEmpty)
+        #expect(migration.profiles[0].appRules == [nestedApp])
+        #expect(migration.profiles[0].domainRules == [domain])
+        #expect(migration.profiles[0].name == profile.name)
+    }
+
+    @Test("Static and resolved upstream endpoints bypass only their own ports", arguments: [TransportProtocol.tcp, .udp])
     func remoteBypass(transport: TransportProtocol) {
         let hy2IP = ProxyEndpoint(
             name: "Hy2 IP", proto: .socks5, host: "127.0.0.1", port: 1084,
@@ -106,13 +236,17 @@ struct ManagedTunnelTests {
             outlet: .proxy(hy2.id), protocolPolicy: .tcpAndUDP
         )
         let config = RoutingConfig(isMasterEnabled: true, proxies: [hy2, vless, hy2IP, vlessIP], appRules: [rule])
-        let snapshot = CompiledRoutingSnapshot(config: config)
+        let snapshot = CompiledRoutingSnapshot(config: config, dynamicUpstreamEndpoints: [
+            ResolvedUpstreamEndpoint(ip: "::ffff:192.0.2.30", port: 8443),
+            ResolvedUpstreamEndpoint(ip: "[2001:db8::40]", port: 9443)
+        ])
         let identity = IdentityResolution.resolved(ProcessIdentity(
             pid: 123, uid: config.ownerUID, executablePath: nil, signingIdentifier: "test.sing-box"
         ))
         let remotes: [(ip: String?, host: String?, port: UInt16)] = [
             (nil, "HY2.EXAMPLE.", 8443), (nil, "vless.example", 9443),
-            ("192.0.2.10", nil, 7443), ("2001:db8::20", nil, 6443)
+            ("192.0.2.10", nil, 7443), ("2001:db8::20", nil, 6443),
+            ("192.0.2.30", nil, 8443), ("2001:db8::40", nil, 9443)
         ]
         for remote in remotes {
             func decision(port: UInt16) -> MatchDecision {

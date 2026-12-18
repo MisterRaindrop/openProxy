@@ -6,33 +6,47 @@ import Synchronization
 /// contribute to enforcement only and are never echoed in usage snapshots.
 final class SessionTrafficTracker: Sendable {
     private struct State {
+        private let sessionID: UUID
         var policies: [ProxyID: ProxyQuotaPolicy] = [:]
         var baselines: [ProxyID: ProxyTrafficBaseline] = [:]
-        var baselineSessionOffsets: [ProxyID: (up: UInt64, down: UInt64)] = [:]
+        var hasSyncedBaselines = false
         var sessionTotals: [ProxyID: (up: UInt64, down: UInt64, flows: UInt64)] = [:]
         var appTotals: [ProxyID: [String: AppTrafficRecord]] = [:]
         var exceededProxies: Set<ProxyID> = []
+        // Admission checks can observe expiry before a caller that can abort existing flows.
+        var pendingFlowAborts: Set<ProxyID> = []
 
-        func isExceeded(_ id: ProxyID) -> Bool {
+        init(sessionID: UUID) {
+            self.sessionID = sessionID
+        }
+
+        func isExceeded(_ id: ProxyID, now: Date = Date()) -> Bool {
             guard let policy = policies[id], policy.isEnabled else { return false }
-            let baseline = baselines[id]
-            guard baseline?.isQuotaBypassed != true else { return false }
+            guard hasSyncedBaselines, let baseline = baselines[id] else { return true }
+            if baseline.isQuotaBypassed && (baseline.validUntil.map { now < $0 } ?? true) {
+                return false
+            }
+
+            // The ledger may have read the counters well before this baseline arrived.
             let totals = sessionTotals[id]
-            let offset = baselineSessionOffsets[id] ?? (up: 0, down: 0)
             let sessionUp = totals?.up ?? 0
             let sessionDown = totals?.down ?? 0
-            let deltaUp = sessionUp >= offset.up ? (sessionUp - offset.up) : sessionUp
-            let deltaDown = sessionDown >= offset.down ? (sessionDown - offset.down) : sessionDown
+            let sameSession = baseline.sessionID == sessionID
+            let deltaUp = sameSession && sessionUp >= baseline.sessionWatermarkUp
+                ? sessionUp - baseline.sessionWatermarkUp : sessionUp
+            let deltaDown = sameSession && sessionDown >= baseline.sessionWatermarkDown
+                ? sessionDown - baseline.sessionWatermarkDown : sessionDown
             return policy.isExceeded(
-                bytesUp: (baseline?.bytesUp ?? 0) &+ deltaUp,
-                bytesDown: (baseline?.bytesDown ?? 0) &+ deltaDown
+                bytesUp: baseline.bytesUp &+ deltaUp,
+                bytesDown: baseline.bytesDown &+ deltaDown
             )
         }
 
-        mutating func reevaluate() -> Set<ProxyID> {
-            let previous = exceededProxies
-            exceededProxies = Set(policies.keys.filter { isExceeded($0) })
-            return exceededProxies.subtracting(previous)
+        mutating func reevaluate(now: Date) -> Set<ProxyID> {
+            let reported = exceededProxies.subtracting(pendingFlowAborts)
+            pendingFlowAborts.removeAll(keepingCapacity: true)
+            exceededProxies = Set(policies.keys.filter { isExceeded($0, now: now) })
+            return exceededProxies.subtracting(reported)
         }
 
         mutating func record(
@@ -57,7 +71,11 @@ final class SessionTrafficTracker: Sendable {
         }
     }
 
-    private let state = Mutex(State())
+    private let state: Mutex<State>
+
+    init(sessionID: UUID = UUID()) {
+        state = Mutex(State(sessionID: sessionID))
+    }
 
     func updatePolicies(from proxies: [ProxyEndpoint]) -> Set<ProxyID> {
         state.withLock { state in
@@ -66,27 +84,32 @@ final class SessionTrafficTracker: Sendable {
                 state.policies[proxy.id] = proxy.quotaPolicy
                 if state.sessionTotals[proxy.id] == nil { state.sessionTotals[proxy.id] = (0, 0, 0) }
             }
-            return state.reevaluate()
+            return state.reevaluate(now: Date())
         }
     }
 
     func syncBaselines(_ baselines: [ProxyTrafficBaseline]) -> Set<ProxyID> {
         let updated = Dictionary(baselines.map { ($0.proxyID, $0) }, uniquingKeysWith: { _, latest in latest })
         return state.withLock { state in
+            state.hasSyncedBaselines = true
             state.baselines = updated
-            var offsets: [ProxyID: (up: UInt64, down: UInt64)] = [:]
-            offsets.reserveCapacity(updated.count)
-            for id in updated.keys {
-                let totals = state.sessionTotals[id] ?? (up: 0, down: 0, flows: 0)
-                offsets[id] = (up: totals.up, down: totals.down)
-            }
-            state.baselineSessionOffsets = offsets
-            return state.reevaluate()
+            return state.reevaluate(now: Date())
         }
     }
 
     func isQuotaExceeded(proxyID: ProxyID) -> Bool {
-        state.withLock { $0.exceededProxies.contains(proxyID) }
+        state.withLock { state in
+            let exceeded = state.isExceeded(proxyID, now: Date())
+            if exceeded {
+                if state.exceededProxies.insert(proxyID).inserted {
+                    state.pendingFlowAborts.insert(proxyID)
+                }
+            } else {
+                state.exceededProxies.remove(proxyID)
+                state.pendingFlowAborts.remove(proxyID)
+            }
+            return exceeded
+        }
     }
 
     func recordFlowStart(proxyID: ProxyID, app: AppTrafficAttribution) {
@@ -98,8 +121,8 @@ final class SessionTrafficTracker: Sendable {
     ) -> Bool {
         state.withLock { state in
             state.record(proxyID: proxyID, app: app, up: deltaUp, down: deltaDown, flows: 0)
-            guard state.isExceeded(proxyID) else { return false }
-            return state.exceededProxies.insert(proxyID).inserted
+            guard state.isExceeded(proxyID, now: Date()) else { return false }
+            return state.exceededProxies.insert(proxyID).inserted || state.pendingFlowAborts.remove(proxyID) != nil
         }
     }
 
@@ -110,7 +133,7 @@ final class SessionTrafficTracker: Sendable {
             ProxySessionTraffic(
                 proxyID: id, bytesUp: totals.up, bytesDown: totals.down, flowCount: totals.flows,
                 apps: snapshot.appTotals[id]?.values.sorted { $0.id < $1.id } ?? [],
-                isQuotaExceeded: snapshot.exceededProxies.contains(id)
+                isQuotaExceeded: snapshot.isExceeded(id, now: capturedAt)
             )
         }.sorted { $0.proxyID.uuidString < $1.proxyID.uuidString }
         return TrafficUsageSnapshot(sessionID: sessionID, proxies: proxies, capturedAt: capturedAt)

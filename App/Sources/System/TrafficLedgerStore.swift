@@ -35,10 +35,27 @@ public actor TrafficLedgerStore: TrafficLedgerStoring {
         guard ledger.schemaVersion == TrafficLedger.currentSchemaVersion else {
             throw StoreError.unsupportedSchema
         }
+        let manager = FileManager.default
+        let home = manager.homeDirectoryForCurrentUser.path
+        func displayPath(_ path: String) -> String {
+            if path == home { return "~" }
+            guard path.hasPrefix(home + "/") else { return path }
+            return "~" + path.dropFirst(home.count)
+        }
+
+        // App IDs and dictionary keys must still match the session watermarks after a reload.
+        var sanitized = ledger
+        for (key, entry) in ledger.entries {
+            sanitized.entries[key]?.apps = entry.apps.mapValues { app in
+                var record = app
+                record.bundlePath = app.bundlePath.map(displayPath)
+                record.processPath = app.processPath.map(displayPath)
+                return record
+            }
+        }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(ledger)
-        let manager = FileManager.default
+        let data = try encoder.encode(sanitized)
         try manager.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]

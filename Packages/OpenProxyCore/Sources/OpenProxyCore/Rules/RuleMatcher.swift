@@ -1,9 +1,20 @@
 import Foundation
 
+public struct ResolvedUpstreamEndpoint: Sendable, Equatable, Hashable {
+    public let ip: String
+    public let port: UInt16
+
+    public init(ip: String, port: UInt16) {
+        self.ip = ip
+        self.port = port
+    }
+}
+
 public struct CompiledRoutingSnapshot: Sendable {
     public let config: RoutingConfig
     public let selfSigningIdentifiers: Set<String>
     public let selfBundlePrefixes: [String]
+    /// Legacy all-port bypass. Use `dynamicUpstreamEndpoints` for resolved proxy addresses.
     public let dynamicUpstreamIPs: Set<String>
 
     let localProxyTargets: [CompiledAppTarget]
@@ -16,7 +27,8 @@ public struct CompiledRoutingSnapshot: Sendable {
         config: RoutingConfig,
         selfSigningIdentifiers: Set<String> = [],
         selfBundlePrefixes: [String] = [],
-        dynamicUpstreamIPs: Set<String> = []
+        dynamicUpstreamIPs: Set<String> = [],
+        dynamicUpstreamEndpoints: Set<ResolvedUpstreamEndpoint> = []
     ) {
         self.config = config
         self.selfSigningIdentifiers = selfSigningIdentifiers
@@ -25,7 +37,7 @@ public struct CompiledRoutingSnapshot: Sendable {
         }.filter { !$0.isEmpty }
         self.dynamicUpstreamIPs = Set(dynamicUpstreamIPs.compactMap { DestinationClassifier.parseIP($0)?.ip })
         localProxyTargets = config.bypassedLocalProxyTargets.map(CompiledAppTarget.init)
-        upstreamEndpoints = HardBypassFilter.upstreamEndpoints(config.proxies)
+        upstreamEndpoints = HardBypassFilter.upstreamEndpoints(config.proxies, resolved: dynamicUpstreamEndpoints)
         rules = config.appRules.filter(\.isEnabled).map { (CompiledAppTarget($0.target), $0) }
         domainRules = config.domainRules.compactMap(CompiledDomainRule.init)
 

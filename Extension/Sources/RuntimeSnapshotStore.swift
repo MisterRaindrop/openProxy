@@ -8,7 +8,7 @@ import Synchronization
 final class RuntimeSnapshotStore: Sendable {
     struct Session: Sendable {
         let id = UUID()
-        let traffic = SessionTrafficTracker()
+        let traffic: SessionTrafficTracker
         let registry: FlowRegistry
         let log = ConnectionLogBuffer()
         let signingIDs: Set<String>
@@ -17,6 +17,7 @@ final class RuntimeSnapshotStore: Sendable {
         init(signingIDs: Set<String>, bundlePrefixes: [String]) {
             self.signingIDs = signingIDs
             self.bundlePrefixes = bundlePrefixes
+            traffic = SessionTrafficTracker(sessionID: id)
             registry = FlowRegistry(traffic: traffic)
         }
 
@@ -31,8 +32,7 @@ final class RuntimeSnapshotStore: Sendable {
         let session: Session
         private let compiled: Mutex<CompiledRoutingSnapshot>
         var routing: CompiledRoutingSnapshot { compiled.withLock { $0 } }
-        private let upstreamHosts: Set<String>
-        fileprivate let proxyNames: Set<String>
+        fileprivate let proxyPortsByName: [String: Set<UInt16>]
         fileprivate let resolved: Mutex<[String: Set<String>]>
         let needsUDP: Bool
         private let udpApplications: CompiledRoutingSnapshot?
@@ -74,29 +74,35 @@ final class RuntimeSnapshotStore: Sendable {
             self.session = session
             self.endpoints = endpoints
             needsUDP = config.hasAnyEnabledUDPRule
+
+            // Core already covers literal IPs with their configured ports.
+            var portsByName: [String: Set<UInt16>] = [:]
+            func addEndpoint(_ host: String, port: UInt16) {
+                let name = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !name.isEmpty, !name.utf8.contains(0),
+                      DestinationClassifier.classify(
+                          remoteIP: name, remoteHostname: nil, port: port, transport: .tcp
+                      ).remoteIP == nil else { return }
+                portsByName[name, default: []].insert(port)
+            }
+            for proxy in config.proxies {
+                addEndpoint(proxy.host, port: proxy.port)
+                if let ssh = proxy.sshTunnel { addEndpoint(ssh.remoteHost, port: ssh.remotePort) }
+                if let hy2 = proxy.hysteria2 { addEndpoint(hy2.serverHost, port: hy2.serverPort) }
+                if let vless = proxy.vlessReality { addEndpoint(vless.serverHost, port: vless.serverPort) }
+            }
+            proxyPortsByName = portsByName
+
             // Carry DNS answers only for retained hosts. A credential refresh
             // or adding another proxy must not briefly remove loop protection.
-            let hosts = Set(config.proxies.flatMap { proxy in
-                [proxy.host, proxy.sshTunnel?.remoteHost, proxy.hysteria2?.serverHost, proxy.vlessReality?.serverHost]
-                    .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            })
-            upstreamHosts = hosts
-            let names = hosts.filter {
-                !$0.isEmpty && !$0.utf8.contains(0) &&
-                    DestinationClassifier.classify(remoteIP: $0, remoteHostname: nil, port: 0, transport: .tcp).remoteIP == nil
-            }
             var cached = previous?.resolved.withLock { $0 } ?? [:]
-            cached = cached.filter { names.contains($0.key) }
-            for name in names where ["localhost", "localhost."].contains(name.lowercased()) {
+            cached = cached.filter { portsByName[$0.key] != nil }
+            for name in portsByName.keys where name == "localhost" || name == "localhost." {
                 cached[name] = ["127.0.0.1", "::1"]
             }
-            proxyNames = names
             resolved = Mutex(cached)
-            // Core normalizes IPv4/IPv6 literals and ignores nonliteral strings.
-            compiled = Mutex(CompiledRoutingSnapshot(
-                config: config, selfSigningIdentifiers: session.signingIDs,
-                selfBundlePrefixes: session.bundlePrefixes,
-                dynamicUpstreamIPs: hosts.union(cached.values.joined())
+            compiled = Mutex(Self.compile(
+                config: config, session: session, portsByName: portsByName, answers: cached
             ))
             // A global domain rule must never opt an unselected app into UDP.
             // Use Core's own identity matching, including bundle/helper semantics.
@@ -125,6 +131,26 @@ final class RuntimeSnapshotStore: Sendable {
             return decision.verdict != .passthrough(.noMatchingRule)
         }
 
+        private static func compile(
+            config: RoutingConfig, session: Session,
+            portsByName: [String: Set<UInt16>], answers: [String: Set<String>]
+        ) -> CompiledRoutingSnapshot {
+            var dynamicEndpoints = Set<ResolvedUpstreamEndpoint>()
+            for (name, addresses) in answers {
+                guard let ports = portsByName[name] else { continue }
+                for ip in addresses {
+                    for port in ports {
+                        dynamicEndpoints.insert(ResolvedUpstreamEndpoint(ip: ip, port: port))
+                    }
+                }
+            }
+            return CompiledRoutingSnapshot(
+                config: config, selfSigningIdentifiers: session.signingIDs,
+                selfBundlePrefixes: session.bundlePrefixes,
+                dynamicUpstreamIPs: [], dynamicUpstreamEndpoints: dynamicEndpoints
+            )
+        }
+
         fileprivate func updateAddresses(_ answers: [String: Set<String>]) {
             let changed = resolved.withLock {
                 guard $0 != answers else { return false }
@@ -132,11 +158,8 @@ final class RuntimeSnapshotStore: Sendable {
                 return true
             }
             guard changed else { return }
-            let old = routing
-            let updated = CompiledRoutingSnapshot(
-                config: old.config, selfSigningIdentifiers: session.signingIDs,
-                selfBundlePrefixes: session.bundlePrefixes,
-                dynamicUpstreamIPs: upstreamHosts.union(answers.values.joined())
+            let updated = Self.compile(
+                config: routing.config, session: session, portsByName: proxyPortsByName, answers: answers
             )
             compiled.withLock { $0 = updated }
         }
@@ -179,11 +202,11 @@ final class RuntimeSnapshotStore: Sendable {
     /// DNS never runs on an NE callback or under a snapshot lock. Refresh only
     /// while this exact revision is current, and discard removed hosts on apply.
     private func refreshAddresses(for active: Snapshot) {
-        guard !active.proxyNames.isEmpty else { return }
+        guard !active.proxyPortsByName.isEmpty else { return }
         resolver.async { [weak self, weak active] in
             guard let self, let active, snapshot === active else { return }
             var answers = active.resolved.withLock { $0 }
-            for name in active.proxyNames {
+            for name in active.proxyPortsByName.keys {
                 guard snapshot === active else { return }
                 let addresses = Self.resolve(name)
                 if !addresses.isEmpty { answers[name] = addresses }

@@ -37,6 +37,8 @@ public enum ConfigCodec {
             redacted.proxies[index].hysteria2?.sni = host
             redacted.proxies[index].vlessReality?.serverHost = host
             redacted.proxies[index].vlessReality?.sni = host
+            redacted.proxies[index].vlessReality?.flow = ""
+            redacted.proxies[index].vlessReality?.fingerprint = "chrome"
         }
         redacted.appRules = redactedRules(config.appRules)
         redacted.domainRules = []

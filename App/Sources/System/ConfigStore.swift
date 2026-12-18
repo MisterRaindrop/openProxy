@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import OpenProxyCore
 
@@ -46,9 +47,52 @@ actor ConfigStore: ConfigEditing {
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true,
             attributes: [.posixPermissions: 0o700]
         )
-        try data.write(to: fileURL, options: .atomic)
-        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try Self.writePrivateAtomically(data, to: fileURL)
         return next
+    }
+
+    private static func writePrivateAtomically(_ data: Data, to url: URL) throws {
+        let staging = url.path + ".tmp." + UUID().uuidString
+        let fd = Darwin.open(staging, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var closed = false
+        defer {
+            if !closed { Darwin.close(fd) }
+        }
+        do {
+            guard Darwin.fchmod(fd, 0o600) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            try data.withUnsafeBytes { raw in
+                guard let base = raw.baseAddress else { return }
+                var written = 0
+                while written < raw.count {
+                    let n = Darwin.write(fd, base.advanced(by: written), raw.count - written)
+                    if n < 0 {
+                        if errno == EINTR { continue }
+                        throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+                    }
+                    written += n
+                }
+            }
+            guard Darwin.close(fd) == 0 else {
+                closed = true
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+            closed = true
+            guard Darwin.rename(staging, url.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        } catch {
+            if !closed {
+                Darwin.close(fd)
+                closed = true
+            }
+            Darwin.unlink(staging)
+            throw error
+        }
     }
 
     // Persist only the typed routing model. Reject URL userinfo pasted into the host field.

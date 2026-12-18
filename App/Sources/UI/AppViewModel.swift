@@ -2448,9 +2448,6 @@ public final class AppViewModel {
             if let host = proxy.managedRemoteHost, host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return L10n.t("导入失败：托管隧道的服务器地址不能为空", "Import failed: managed tunnels require a server host")
             }
-            if let ssh = proxy.sshTunnel, ssh.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                return L10n.t("导入失败：请在配置中补全 SSH 用户名", "Import failed: add the missing SSH username to the configuration")
-            }
             if proxy.isManagedTunnel, !localPorts.insert(proxy.port).inserted {
                 return L10n.t(
                     "导入失败：多个托管隧道使用本地端口 \(proxy.port)",
@@ -2497,8 +2494,11 @@ public final class AppViewModel {
             }
             let sanitizedImport = decoded
             // Check before persistence moves any supplied secrets into Keychain.
-            let missingSecretsCount = sanitizedImport.proxies.count {
-                Self.needsManagedSecrets(hysteria2: $0.hysteria2, vlessReality: $0.vlessReality)
+            let missingSecretsCount = sanitizedImport.proxies.count { proxy in
+                if let ssh = proxy.sshTunnel, ssh.username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    return true
+                }
+                return Self.needsManagedSecrets(hysteria2: proxy.hysteria2, vlessReality: proxy.vlessReality)
             }
             let didSave = await persistAndApply(syncActiveProfile: false, afterSave: {
                 // An imported endpoint may reuse a local ID with new or missing credentials.

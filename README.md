@@ -17,21 +17,22 @@
 
 </div>
 
-**OpenProxy** is an open-source macOS app built with Swift 6, SwiftUI, and `NETransparentProxyProvider`. Drop an `.app` bundle or CLI binary into OpenProxy, choose a `SOCKS5` or `HTTP CONNECT` upstream, and keep every other app—including Tailscale, corporate VPNs, and local dev servers—on macOS's default network path.
+**OpenProxy** is an open-source macOS app built with Swift 6, SwiftUI, and `NETransparentProxyProvider`. Drop an `.app` bundle or CLI binary into OpenProxy, route through `SOCKS5`, `HTTP CONNECT`, or built-in managed **SSH**, **Hysteria 2 (UDP)**, and **VLESS + REALITY (TCP)** tunnels with per-proxy monthly traffic quotas, and keep every other app—including Tailscale, corporate VPNs, and local dev servers—on macOS's default network path.
 
 > [!NOTE]
-> OpenProxy is a **local application-level router**, not a proxy provider or VPN kill-switch. It never modifies macOS system proxy settings, never installs a TUN interface or root CA certificate, never decrypts HTTPS traffic, and never persists connection history to disk.
+> OpenProxy is a **local application-level router**, not a proxy provider or VPN kill-switch. It never modifies macOS system proxy settings, never installs a TUN interface or root CA certificate, never decrypts HTTPS traffic, and never persists connection history, domains, URLs, or remote IPs to disk.
 
 ---
 
 ## Features
 
 - **Drag-and-drop per-app routing** — Drop any `.app` bundle (including apps outside `/Applications` or in hidden folders), pick from running/installed apps, or add standalone CLI binaries (`curl`, `git`, `ssh`). Helper subprocesses inside an app bundle are matched automatically.
-- **Multiple upstreams & failover** — Route different apps or websites through different `SOCKS5` or `HTTP CONNECT` proxies (loopback such as `127.0.0.1:7890`, LAN, or remote). Optionally assign a backup proxy attempted once only if primary dial or handshake fails before payload transfer.
+- **Multiple upstreams, managed tunnels & failover** — Route different apps or websites through `SOCKS5`, `HTTP CONNECT`, or built-in managed tunnels: **SSH Tunnel** (`/usr/bin/ssh -N -D`), **Hysteria 2 (QUIC/UDP)**, and **VLESS + REALITY (TLS 1.3)** supervised via `sing-box` with auto-reconnect, macOS wake recovery, port-scoped anti-loop bypass, and clean shutdown on app quit. Optionally assign a backup proxy attempted once only on primary dial/handshake failure before payload transfer (never on quota block).
+- **Per-proxy monthly traffic accounting & hard quota circuit breaker** — Track real-time up/down byte totals and per-app traffic breakdowns per proxy (decimal SI units, customizable display mode in Settings: `Total + Up/Down`, `Total Only`, or `Up/Down Only`). Configure per-proxy monthly limits (`Total` or `Download Only` for cloud egress tiers), reset day (`1–28`), 80%/95% warnings, and temporary period bypass. Exceeding a quota enforces **strict Fail-Closed** blocking (`EDQUOT` immediate in-flight abort, no failover, no direct fallback) and can automatically stop the managed SSH or `sing-box` tunnel.
 - **Per-site browser routing without HTTPS MITM** — Evaluate ordered domain, wildcard (`*.example.com`), IP/CIDR, and port rules using `remoteHostname` and bounded (2 s / 4 KiB) plaintext TLS ClientHello SNI & HTTP `Host` peeking with raw byte replay.
 - **Per-app protocol policies** — Leave UDP untouched by default (`TCP Only`), enable `TCP + UDP` via SOCKS5 `UDP ASSOCIATE` per app, or choose `QUIC → TCP` to reject UDP 443 and encourage clean TCP fallback.
-- **Live flow inspector & offline Dry-Run** — Watch active flows and bounded in-memory history, inspect exact rule matches and upstream errors, create rules in one click, and preview routing decisions offline without opening connections.
-- **Native macOS UX + CLI & MCP** — Menu Bar resident mode (hide on window close), routing profiles, Launch at Login, live **English / 简体中文** language switching, a read-only CLI, and a stdio MCP server.
+- **Live flow inspector & offline Dry-Run** — Watch active flows and bounded in-memory history, inspect exact rule matches and upstream errors, copy privacy-redacted diagnostics for bug reports, create rules in one click, and preview routing decisions offline without opening connections.
+- **Native macOS UX + CLI & MCP** — Menu Bar resident mode (hide on window close), routing profiles, automatic in-place System Extension version upgrade, Launch at Login, live **English / 简体中文** language switching, a read-only CLI (`traffic-stats`, `export-redacted`), and a privacy-redacted stdio MCP server.
 
 ---
 
@@ -41,19 +42,19 @@ Unselected flows return immediately (`handleNewFlow -> false`) to macOS, while m
 
 ```mermaid
 flowchart LR
-    APP["OpenProxy.app<br/>SwiftUI · User Keychain"] -. "Config + In-Memory Secrets" .-> EXT
+    APP["OpenProxy.app<br/>SwiftUI · Keychain · Managed Tunnels"] -. "Redacted Config + In-Memory Secrets" .-> EXT
 
     subgraph EXT_BOX["macOS Network Extension"]
-        EXT["OpenProxyExtension<br/>NETransparentProxyProvider"]
+        EXT["OpenProxyExtension<br/>NETransparentProxyProvider<br/>Metering & Quota Circuit Breaker"]
     end
 
     A1["Selected Apps & CLI"] --> EXT
     A2["Browser (SNI Rules)"] --> EXT
     A3["All Other Apps"] -. "Passthrough" .-> NET["macOS Default Network"]
 
-    EXT -->|"App / Domain Rule"| P1["Proxy A (SOCKS5 / HTTP)"]
-    EXT -->|"Alternate / Failover"| P2["Proxy B"]
-    EXT -->|"Hard Bypass (LAN / Loopback / Tailscale)"| NET
+    EXT -->|"App / Domain Rule"| P1["Upstream Proxy (SOCKS5 / HTTP)"]
+    EXT -->|"Managed Tunnel"| P2["Local Supervisor (SSH / Hysteria 2 / VLESS+REALITY)"]
+    EXT -->|"Hard Bypass (LAN / Loopback / Tailscale / Tunnel Host:Port)"| NET
 ```
 
 For routing precedence, dynamic UDP admission, and IPC invariants, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -66,6 +67,7 @@ For routing precedence, dynamic UDP admission, and IPC invariants, see [docs/ARC
 
 - **macOS 15.0 (Sequoia)** or later
 - **Xcode 16+** (Swift 6.0) and **[XcodeGen](https://github.com/yonaskolb/XcodeGen)** (`brew install xcodegen`)
+- Optional: **[sing-box](https://sing-box.sagernet.org/)** (`brew install sing-box`) if you use built-in managed **Hysteria 2** or **VLESS + REALITY** tunnels *(managed SSH tunnels use macOS's built-in `/usr/bin/ssh` with zero extra dependencies)*
 - An **Apple Developer Program** account with Network Extension capability to run the live System Extension on your Mac *(not required for unit tests, CLI tools, or unsigned builds)*
 
 ### 1. Run Core Unit Tests
@@ -112,12 +114,14 @@ swift run --package-path Tools/openproxy-cli openproxy-cli status
 swift run --package-path Tools/openproxy-cli openproxy-cli list-apps
 swift run --package-path Tools/openproxy-cli openproxy-cli list-proxies
 swift run --package-path Tools/openproxy-cli openproxy-cli list-rules
+swift run --package-path Tools/openproxy-cli openproxy-cli traffic-stats
 swift run --package-path Tools/openproxy-cli openproxy-cli dry-run \
   --app Safari --host example.com --port 443 --proto tcp
+swift run --package-path Tools/openproxy-cli openproxy-cli export-redacted
 swift run --package-path Tools/openproxy-cli openproxy-cli export-sanitized
 ```
 
-> Set `OPENPROXY_EXTENSION_BUNDLE_ID` for exact extension matching in `status` if you customized `OPENPROXY_BUNDLE_ID_PREFIX`. Note that `export-sanitized` strips proxy credentials while preserving hosts, app paths, and rules.
+> Set `OPENPROXY_EXTENSION_BUNDLE_ID` for exact extension matching in `status` if you customized `OPENPROXY_BUNDLE_ID_PREFIX`. Use `export-redacted` for public sharing or bug reports (strips credentials, hosts, SNIs, domain rules, app paths, profiles, and `ownerUID`), and `export-sanitized` for personal device migration (strips credentials while preserving hosts and rules). `list-proxies` redacts remote hosts by default (pass `--show-remote-hosts` to reveal).
 
 #### Read-only MCP Server (`--mcp`)
 ```zsh
@@ -125,7 +129,7 @@ swift build -c release --package-path Tools/openproxy-cli
 # Register binary with your MCP client: Tools/openproxy-cli/.build/release/openproxy-cli --mcp
 ```
 
-Exposes four read-only tools (`readOnlyHint: true`): `openproxy_status`, `openproxy_list_rules`, `openproxy_dry_run`, and `openproxy_export_sanitized`.
+Exposes read-only tools (`readOnlyHint: true`): `openproxy_status`, `openproxy_list_rules`, `openproxy_dry_run`, `openproxy_export_redacted`, and `openproxy_export_sanitized` (both MCP export tools return privacy-redacted JSON to prevent leaking private hosts, paths, or credentials to remote AI clients).
 
 #### Standalone Proxy & UDP Probe (`openproxy-probe`)
 Independently tests TCP connect, TCP tunnel, `SOCKS5 UDP ASSOCIATE`, and bidirectional UDP forwarding via `--stun` or `--udp-echo`:
@@ -164,10 +168,11 @@ openProxy/
 
 ## Security & Privacy
 
-- **Keychain-only credentials** — Passwords are stored in the user's Data Protection Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) and delivered to the System Extension strictly in memory.
-- **Credential-isolated imports & edits** — Importing a JSON config enforces a 2 MiB size limit, strips all `credentialKey` references, and resets remote plaintext auth consent (`allowPlaintextRemoteAuth = false`). Editing a proxy's host, port, or protocol clears prior consent and prevents silent reuse of a previous endpoint's password.
-- **Automatic anti-loop bypass** — Loopback (`127.0.0.0/8`, `::1`), link-local, multicast, RFC 1918 LAN (configurable), Tailscale CGNAT (`100.64.0.0/10`, configurable), OpenProxy itself, and configured upstream endpoints bypass interception.
-- **Bounded IPC** — Extension messages enforce a 2 MiB payload limit, protocol version, session ID, monotonic revision, and owner UID checks.
+- **Keychain-only credentials & `0o600` local storage** — Proxy passwords and managed tunnel secrets (Hysteria 2 password, VLESS UUID / REALITY public key / short ID) are stored strictly in the user's Data Protection Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`), never written to `routing.json` or `NETransparentProxyManager.providerConfiguration`. Local config (`routing.json`), traffic ledger (`traffic-ledger.json`), and ephemeral `sing-box` runtime configs are written atomically with `0o600` permissions inside `0o700` directories and cleaned up on shutdown.
+- **Credential-isolated imports & edits** — Importing a JSON config enforces a 2 MiB size limit, validates port/tunnel invariants, strips all `credentialKey` references, and resets remote plaintext auth consent (`allowPlaintextRemoteAuth = false`). Editing any proxy or managed tunnel's server host, port, or protocol clears prior consent and blocks silent reuse of a previous endpoint's Keychain secrets. Hysteria 2 enforces TLS certificate verification by default (`insecureSkipVerify = false`).
+- **Privacy-first traffic ledger & sharing redaction** — `traffic-ledger.json` stores only aggregated per-proxy / per-app byte counts with home-directory prefixes redacted to `~` (never domains, URLs, or remote IPs). UI "Export Redacted JSON", clipboard diagnostic summaries, and MCP export tools strip secrets, hosts, SNIs, rules, signing IDs, and local paths.
+- **Port-scoped automatic anti-loop bypass** — Loopback (`127.0.0.0/8`, `::1`), link-local, multicast, RFC 1918 LAN (configurable), Tailscale CGNAT (`100.64.0.0/10`, configurable), OpenProxy itself, and configured upstream/managed-tunnel `(host/IP, port)` endpoints bypass interception without bypassing unrelated ports on the same IP.
+- **Bounded IPC & Fail-Closed quotas** — Extension messages enforce a 2 MiB payload limit, protocol version, session ID, monotonic revision, and owner UID checks. Quota-enabled proxies fail closed (`EDQUOT`) until a valid current-period baseline is synced and never fail over or fall back to direct when exhausted.
 
 Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
 

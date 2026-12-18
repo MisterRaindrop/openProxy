@@ -5,7 +5,22 @@ All notable changes to OpenProxy will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-18
+
+### Added
+- **Native Managed Tunnels**: Built-in supervision for **SSH Tunnels** (`/usr/bin/ssh -N -D`), **Hysteria 2 (QUIC/UDP)**, and **VLESS + REALITY (TLS 1.3)** via `sing-box`, with automatic reconnect, macOS wake recovery, categorized diagnostics, and synchronous termination on app quit.
+- **Per-Proxy Monthly Traffic Accounting & Hard Quota Circuit Breaker**: Real-time TCP/UDP byte metering in the System Extension, persistent monthly ledger (`traffic-ledger.json`) with per-app traffic breakdown, customizable traffic display mode (`Total + Up/Down`, `Total Only`, `Up/Down Only`), per-proxy `Total` or `Download Only` quota counting, reset day (`1–28`), 80%/95% warnings, period bypass, and strict Fail-Closed (`EDQUOT`) in-flight abort with optional automatic managed-tunnel stop.
+- **Menu Bar Resident Mode & Extension Auto-Upgrade**: Hide main window to Menu Bar on close by default, prominent "Open OpenProxy" action, and automatic in-place System Extension version upgrades when app build version increments.
+- **CLI & Privacy-Redacted Export**: Added `openproxy-cli traffic-stats`, `openproxy-cli export-redacted`, `openproxy_export_redacted` MCP tool, and separate "Export Redacted JSON" vs "Export Migration Backup" UI actions.
+
+### Security
+- Store Hysteria 2 passwords and VLESS+REALITY secrets strictly in macOS Keychain with automatic migration of legacy plaintext fields; strip managed tunnel secrets and inactive Wi-Fi profiles/SSIDs before sending configuration to `NETransparentProxyManager.providerConfiguration` or IPC.
+- Enforce TLS certificate verification by default for Hysteria 2 (`insecureSkipVerify = false`) with explicit warning when disabled.
+- Block silent Keychain secret reuse when a managed tunnel's server host, port, or protocol changes.
+- Enforce atomic `0o600` persistence for `routing.json` and `traffic-ledger.json`, redact home directory prefixes across ledger keys and paths, and strictly redact clipboard diagnostics and MCP exports.
+- Scope dynamic upstream anti-loop bypass to exact resolved `(IP, port)` pairs and verify backup proxy quota immediately before failover dialing.
+
+## [0.1.0] - 2026-12-17
 
 ### Added
 - Native macOS 15+ SwiftUI application and `NETransparentProxyProvider` System Extension.

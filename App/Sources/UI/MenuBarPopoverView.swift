@@ -38,26 +38,32 @@ public struct MenuBarPopoverView: View {
 
     private var headerSection: some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    StatusDot(
-                        tone: viewModel.effectiveStatusTone,
-                        size: 8,
-                        isPulsing: viewModel.effectiveStatusIsPulsing
-                    )
-                    Text("OpenProxy · \(viewModel.effectiveStatusLabel)")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(viewModel.isAwaitingAppProxyAssignment ? Color(nsColor: .systemOrange) : .primary)
+            Button {
+                bringMainWindowToFront()
+            } label: {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        StatusDot(
+                            tone: viewModel.effectiveStatusTone,
+                            size: 8,
+                            isPulsing: viewModel.effectiveStatusIsPulsing
+                        )
+                        Text("OpenProxy · \(viewModel.effectiveStatusLabel)")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundStyle(viewModel.isAwaitingAppProxyAssignment ? Color(nsColor: .systemOrange) : .primary)
+                            .lineLimit(1)
+                    }
+                    Text(L10n.t(
+                        "\(viewModel.enabledProxiedAppCount) 个应用 · \(viewModel.config.domainRules.filter(\.isEnabled).count) 条规则 · 默认：\(viewModel.defaultProxyDisplayName)",
+                        "\(viewModel.enabledProxiedAppCount) apps · \(viewModel.config.domainRules.filter(\.isEnabled).count) rules · Default: \(viewModel.defaultProxyDisplayName)"
+                    ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                Text(L10n.t(
-                    "\(viewModel.enabledProxiedAppCount) 个应用 · \(viewModel.config.domainRules.filter(\.isEnabled).count) 条规则 · 默认：\(viewModel.defaultProxyDisplayName)",
-                    "\(viewModel.enabledProxiedAppCount) apps · \(viewModel.config.domainRules.filter(\.isEnabled).count) rules · Default: \(viewModel.defaultProxyDisplayName)"
-                ))
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
             Spacer()
 
@@ -284,29 +290,21 @@ public struct MenuBarPopoverView: View {
 
     private var footerSection: some View {
         HStack(spacing: 8) {
-            Button(role: .destructive) {
-                Task { await viewModel.emergencyStop() }
-            } label: {
-                Label(L10n.t("紧急停用", "Emergency Stop"), systemImage: "bolt.slash")
-            }
-            .buttonStyle(.bordered)
-            .tint(Color(nsColor: .systemRed))
-            .controlSize(.small)
-
-            Spacer()
-
-            Button(L10n.t("打开主窗口", "Open Window")) {
+            Button {
                 bringMainWindowToFront()
+            } label: {
+                Label(L10n.t("打开 OpenProxy", "Open OpenProxy"), systemImage: "macwindow")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(maxWidth: .infinity)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(.borderedProminent)
+            .controlSize(.regular)
 
             Button(L10n.t("退出", "Quit")) {
                 NSApp.terminate(nil)
             }
-            .buttonStyle(.plain)
-            .font(.system(size: 11.5))
-            .foregroundStyle(.secondary)
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
         }
     }
 
@@ -314,7 +312,7 @@ public struct MenuBarPopoverView: View {
         NSApp.setActivationPolicy(.regular)
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)
-        DispatchQueue.main.async {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
             NSApp.activate(ignoringOtherApps: true)
             for window in NSApp.windows where window.level == .normal && window.canBecomeMain {
                 window.makeKeyAndOrderFront(nil)

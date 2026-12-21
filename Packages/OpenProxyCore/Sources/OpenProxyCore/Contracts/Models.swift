@@ -120,7 +120,7 @@ public struct VLESSRealityConfig: Codable, Sendable, Equatable, Hashable {
         serverHost: String,
         serverPort: UInt16 = 443,
         uuid: String = "",
-        sni: String = "www.microsoft.com",
+        sni: String = "",
         publicKey: String = "",
         shortID: String = "",
         fingerprint: String = "chrome",
@@ -147,7 +147,7 @@ public struct VLESSRealityConfig: Codable, Sendable, Equatable, Hashable {
             serverHost: c.decode(String.self, forKey: .serverHost),
             serverPort: c.decodeIfPresent(UInt16.self, forKey: .serverPort) ?? 443,
             uuid: c.decodeIfPresent(String.self, forKey: .uuid) ?? "",
-            sni: c.decodeIfPresent(String.self, forKey: .sni) ?? "www.microsoft.com",
+            sni: c.decodeIfPresent(String.self, forKey: .sni) ?? "",
             publicKey: c.decodeIfPresent(String.self, forKey: .publicKey) ?? "",
             shortID: c.decodeIfPresent(String.self, forKey: .shortID) ?? "",
             fingerprint: c.decodeIfPresent(String.self, forKey: .fingerprint) ?? "chrome",
@@ -520,7 +520,7 @@ public struct DomainRule: Codable, Sendable, Equatable, Identifiable, Hashable {
     public var name: String
     /// `nil` applies to any app; non-nil restricts the rule to flows matching the referenced `AppRule.id`.
     public var appRuleID: RuleID?
-    /// Exact domains, wildcard suffixes (`*.chatgpt.com`), or IPv4/IPv6 CIDR (`192.168.0.0/16`).
+    /// Exact domains, wildcard suffixes (`*.example.com`), or IPv4/IPv6 CIDR (`192.168.0.0/16`).
     public var hostPatterns: [String]
     /// Empty means match any destination port.
     public var ports: [UInt16]

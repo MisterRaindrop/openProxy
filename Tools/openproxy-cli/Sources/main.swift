@@ -341,7 +341,7 @@ private enum MCP {
             let version = params["protocolVersion"] as? String ?? preferred
             result = [
                 "protocolVersion": versions.contains(version) ? version : preferred,
-                "serverInfo": ["name": "openproxy-cli", "version": "0.1.0"],
+                "serverInfo": ["name": "openproxy-cli", "version": "0.2.1"],
                 "capabilities": ["tools": ["listChanged": false]]
             ]
         case "ping":

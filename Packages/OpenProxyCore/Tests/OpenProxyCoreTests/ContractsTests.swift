@@ -92,7 +92,7 @@ struct ContractsTests {
             serverAliveInterval: 20
         )
         let proxy = ProxyEndpoint(
-            name: "GCP US-West",
+            name: "Cloud Region A",
             proto: .socks5,
             host: "127.0.0.1",
             port: 1080,

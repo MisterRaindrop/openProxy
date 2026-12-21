@@ -8,6 +8,24 @@ public enum DomainPatternMatcher {
         return pattern.matches(Target(hostname: hostname, ip: ip))
     }
 
+    /// Returns true if and only if `raw` parses as a valid domain, wildcard suffix, IP literal, or CIDR
+    /// accepted at runtime (rejecting control characters, NUL bytes, bare `*`, and invalid prefixes).
+    public static func isValidPattern(_ raw: String) -> Bool {
+        guard !raw.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) else {
+            return false
+        }
+        return Pattern(raw) != nil
+    }
+
+    /// Returns true for valid catch-all network CIDRs (`0.0.0.0/0` or `::/0`) so UIs can warn users.
+    public static func isBroadCIDR(_ raw: String) -> Bool {
+        guard isValidPattern(raw), let parsed = Pattern(raw) else { return false }
+        if case .network(_, let prefix) = parsed {
+            return prefix == 0
+        }
+        return false
+    }
+
     /// Parse once per destination, independently of the number of rules.
     struct Target {
         let hostname: String?

@@ -1,5 +1,7 @@
+import AppKit
 import OpenProxyCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 public struct RulesView: View {
     @Bindable public var viewModel: AppViewModel
@@ -7,10 +9,11 @@ public struct RulesView: View {
     // Dry-Run state
     @State private var dryRunSelectedAppID: RuleID?
     @State private var dryRunCustomAppName: String = "Safari"
-    @State private var dryRunTargetInput: String = "chatgpt.com:443"
+    @State private var dryRunTargetInput: String = "api.example.com:443"
     @State private var dryRunTransport: TransportProtocol = .tcp
     @State private var dryRunResult: DryRunResult?
     @State private var dryRunError: String?
+    @State private var isShowingImportSheet = false
 
     public init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -33,6 +36,9 @@ public struct RulesView: View {
         }
         .sheet(item: $viewModel.domainRuleSheetMode) { mode in
             DomainRuleEditorSheet(mode: mode, viewModel: viewModel)
+        }
+        .sheet(isPresented: $isShowingImportSheet) {
+            DomainRuleImportSheet(viewModel: viewModel)
         }
         .onAppear {
             if dryRunSelectedAppID == nil, let firstApp = viewModel.config.appRules.first {
@@ -67,6 +73,25 @@ public struct RulesView: View {
             }
 
             Spacer()
+
+            Button {
+                presentExportRulesPanel()
+            } label: {
+                Label(L10n.t("导出规则", "Export"), systemImage: "square.and.arrow.up")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .disabled(viewModel.config.domainRules.isEmpty)
+            .help(L10n.t("将当前域名规则导出为不含密钥的便携 JSON 规则包", "Export current domain rules as a portable JSON rule pack (no secrets)"))
+
+            Button {
+                isShowingImportSheet = true
+            } label: {
+                Label(L10n.t("导入规则", "Import Rules"), systemImage: "square.and.arrow.down")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.regular)
+            .help(L10n.t("从 JSON 文件或剪贴板导入规则（支持 AI 生成的规则包，可预览并绑定出口）", "Import rules from a JSON file or clipboard (supports AI-generated packs with live preview and outlet binding)"))
 
             Button {
                 viewModel.domainRuleSheetMode = .add
@@ -115,7 +140,7 @@ public struct RulesView: View {
                     }
 
                     // Host:Port Input
-                    TextField(L10n.t("目标主机:端口（如 chatgpt.com:443）", "Host:Port (e.g. chatgpt.com:443)"), text: $dryRunTargetInput)
+                    TextField(L10n.t("目标主机:端口（如 api.example.com:443）", "Host:Port (e.g. api.example.com:443)"), text: $dryRunTargetInput)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 12, design: .monospaced))
                         .onSubmit { runDryRun() }
@@ -243,8 +268,8 @@ public struct RulesView: View {
         dryRunError = nil
         guard let (host, port) = parseHostAndPort(dryRunTargetInput) else {
             dryRunError = L10n.t(
-                "请输入有效的目标主机与端口（例如 chatgpt.com:443 或 192.168.1.1:80）",
-                "Enter a valid destination host and port (e.g. chatgpt.com:443 or 192.168.1.1:80)"
+                "请输入有效的目标主机与端口（例如 api.example.com:443 或 192.168.1.1:80）",
+                "Enter a valid destination host and port (e.g. api.example.com:443 or 192.168.1.1:80)"
             )
             dryRunResult = nil
             return
@@ -364,8 +389,8 @@ public struct RulesView: View {
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(.secondary)
             Text(L10n.t(
-                "例如为 Safari 添加 *.chatgpt.com → 代理 A、*.github.com → 代理 B，或拦截指定广告/遥测域名，实现同一浏览器不同网站走不同代理。",
-                "For example, route *.chatgpt.com → Proxy A and *.github.com → Proxy B inside Safari, or block ad/telemetry domains."
+                "例如为 Safari 添加 *.example.com → 代理 A、*.example.org → 代理 B，或拦截指定遥测域名，实现同一浏览器不同网站走不同代理。",
+                "For example, route *.example.com → Proxy A and *.example.org → Proxy B inside Safari, or block telemetry domains."
             ))
                 .font(.system(size: 11.5))
                 .foregroundStyle(.tertiary)
@@ -413,6 +438,34 @@ public struct RulesView: View {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(Color(nsColor: .systemPurple).opacity(0.22), lineWidth: 1)
         )
+    }
+
+    private func presentExportRulesPanel() {
+        let panel = NSSavePanel()
+        panel.title = L10n.t("导出域名规则包（JSON）", "Export Domain Rule Pack (JSON)")
+        panel.message = L10n.t(
+            "导出的规则包包含规则名称、域名和网段（不含密钥、UUID 与代理真实地址，代理将自动替换为 proxy-1 等匿名别名）。分享前请确认不含私人域名。",
+            "Exported rule packs include rule names, domains, and CIDRs (secrets, UUIDs, and raw proxy hosts are replaced with anonymous aliases like proxy-1). Review before sharing publicly."
+        )
+        panel.nameFieldStringValue = "openproxy-rules.json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try viewModel.exportDomainRulesJSON()
+            try data.write(to: url, options: .atomic)
+            viewModel.showToast(L10n.t(
+                "已导出 \(viewModel.config.domainRules.count) 条规则至 \(url.lastPathComponent)",
+                "Exported \(viewModel.config.domainRules.count) rule(s) to \(url.lastPathComponent)"
+            ))
+        } catch let packError as DomainRulePackError {
+            viewModel.showToast(packError.localizedDescription(isEnglish: LanguageManager.shared.isEnglish))
+        } catch {
+            viewModel.showToast(L10n.t(
+                "导出规则失败：\(error.localizedDescription)",
+                "Failed to export rules: \(error.localizedDescription)"
+            ))
+        }
     }
 }
 
@@ -587,8 +640,8 @@ private struct DomainRuleEditorSheet: View {
                     Text(editingRule == nil ? L10n.t("新增域名 / IP / 端口规则", "Add Domain / IP / Port Rule") : L10n.t("编辑规则", "Edit Rule"))
                         .font(.system(size: 14.5, weight: .semibold))
                     Text(L10n.t(
-                        "支持通配符域名（*.chatgpt.com）、精确域名与 IPv4 / IPv6 CIDR（如 192.168.0.0/16）",
-                        "Supports wildcard domains (*.chatgpt.com), exact domains, and IPv4 / IPv6 CIDRs (e.g. 192.168.0.0/16)"
+                        "支持通配符域名（*.example.com）、精确域名与 IPv4 / IPv6 CIDR（如 192.168.0.0/16）",
+                        "Supports wildcard domains (*.example.com), exact domains, and IPv4 / IPv6 CIDRs (e.g. 192.168.0.0/16)"
                     ))
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
@@ -692,11 +745,25 @@ private struct DomainRuleEditorSheet: View {
                             )
 
                         Text(L10n.t(
-                            "示例：*.chatgpt.com、openai.com、10.20.0.0/16、fd00::/8",
-                            "Examples: *.chatgpt.com, openai.com, 10.20.0.0/16, fd00::/8"
+                            "示例：*.example.com、api.example.org、10.20.0.0/16、fd00::/8",
+                            "Examples: *.example.com, api.example.org, 10.20.0.0/16, fd00::/8"
                         ))
                             .font(.system(size: 11))
                             .foregroundStyle(.tertiary)
+                    }
+
+                    if parsedPatterns.contains(where: DomainPatternMatcher.isBroadCIDR) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(Color(nsColor: .systemOrange))
+                            Text(L10n.t(
+                                "注意：包含全网段 CIDR（0.0.0.0/0 或 ::/0），将匹配所有公网 IP 目标。",
+                                "Notice: Contains a catch-all CIDR (0.0.0.0/0 or ::/0) matching all public IP destinations."
+                            ))
+                            .font(.system(size: 11))
+                            .foregroundStyle(Color(nsColor: .systemOrange))
+                        }
                     }
 
                     Toggle(L10n.t("保存后立即启用此规则", "Enable this rule immediately upon saving"), isOn: $isEnabled)
@@ -771,6 +838,13 @@ private struct DomainRuleEditorSheet: View {
             validationError = L10n.t("请至少填写一个域名、通配符或 CIDR", "Enter at least one domain, wildcard, or CIDR")
             return
         }
+        if let invalid = patterns.first(where: { !DomainPatternMatcher.isValidPattern($0) }) {
+            validationError = L10n.t(
+                "模式「\(invalid)」无效，请填写有效的域名、通配符（*.example.com）或 IP/CIDR",
+                "Invalid pattern \"\(invalid)\". Enter a valid domain, wildcard (*.example.com), or IP/CIDR."
+            )
+            return
+        }
 
         let trimmedPorts = portsText.trimmingCharacters(in: .whitespacesAndNewlines)
         var parsedPorts: [UInt16] = []
@@ -818,5 +892,825 @@ private struct DomainRuleEditorSheet: View {
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.secondary)
             .frame(width: 86, alignment: .trailing)
+    }
+}
+
+// MARK: - Domain Rule Import Sheet (JSON File or AI-Generated Paste)
+
+private struct DomainRuleImportSheet: View {
+    let viewModel: AppViewModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var rawJSONText: String = ""
+    @State private var loadedFileName: String?
+    @State private var parsedEntries: [DomainRulePackEntry] = []
+    @State private var parseError: String?
+    @State private var submitError: String?
+    @State private var isParsing = false
+
+    @State private var selectedEntryIDs: Set<UUID> = []
+    @State private var outletByEntryID: [UUID: Outlet] = [:]
+    @State private var appScopeByEntryID: [UUID: ResolvedAppScope] = [:]
+    @State private var insertAtTopByEntryID: [UUID: Bool] = [:]
+    @State private var expandedEntryIDs: Set<UUID> = []
+    @State private var conflictMode: DomainRuleImportConflictMode = .addAsNew
+
+    @State private var previewRevision: UInt64 = 0
+    @State private var previewActiveProfileID: UUID?
+    @State private var parseGeneration: UInt64 = 0
+    @State private var suppressNextOnChangeParse = false
+    @State private var parseTask: Task<Void, Never>?
+    @State private var promptResetTask: Task<Void, Never>?
+    @State private var isImporting = false
+    @State private var copiedPromptBanner = false
+
+    private var selectedEntries: [DomainRulePackEntry] {
+        parsedEntries.filter { selectedEntryIDs.contains($0.id) }
+    }
+
+    private var unresolvedOutletCount: Int {
+        selectedEntries.filter { outletByEntryID[$0.id] == nil }.count
+    }
+
+    private var unresolvedAppScopeCount: Int {
+        selectedEntries.filter { entry in
+            if case .needsBinding = (appScopeByEntryID[entry.id] ?? .global) { return true }
+            return false
+        }.count
+    }
+
+    private var isPreviewStale: Bool {
+        !parsedEntries.isEmpty && (
+            previewRevision != viewModel.config.revision
+            || previewActiveProfileID != viewModel.config.activeProfileID
+        )
+    }
+
+    private var currentPreviewPlan: DomainRuleMergePlanResult? {
+        guard !selectedEntries.isEmpty, unresolvedOutletCount == 0, unresolvedAppScopeCount == 0 else {
+            return nil
+        }
+        let items = buildImportItems()
+        return DomainRuleMergePlanner.plan(
+            existing: viewModel.config.domainRules,
+            incoming: items,
+            conflictMode: conflictMode
+        )
+    }
+
+    private var canSubmit: Bool {
+        parseError == nil
+            && !isParsing
+            && !isImporting
+            && !isPreviewStale
+            && !selectedEntries.isEmpty
+            && unresolvedOutletCount == 0
+            && unresolvedAppScopeCount == 0
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t("导入分流规则（JSON / AI 生成）", "Import Routing Rules (JSON / AI-Generated)"))
+                        .font(.system(size: 15, weight: .semibold))
+                    Text(L10n.t(
+                        "选择本地 .json 规则文件（≤ 512 KB），或直接粘贴任意 AI 按格式生成的 JSON；导入前可核对每条规则、应用作用域与出口",
+                        "Choose a local .json file (≤ 512 KB) or paste JSON from any AI assistant. Verify patterns, app scopes, and outlets before applying."
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button(L10n.t("关闭", "Close")) { dismiss() }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 14)
+
+            Divider()
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    // Action Toolbar: Pick File / Paste / Copy AI Prompt
+                    HStack(spacing: 8) {
+                        Button {
+                            chooseJSONFile()
+                        } label: {
+                            Label(L10n.t("选择 JSON 文件…", "Choose JSON File…"), systemImage: "doc.badge.plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(isImporting)
+
+                        Button {
+                            pasteFromClipboard()
+                        } label: {
+                            Label(L10n.t("粘贴剪贴板", "Paste Clipboard"), systemImage: "doc.on.clipboard")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(isImporting)
+
+                        Button {
+                            copyAIPromptToClipboard()
+                        } label: {
+                            Label(
+                                copiedPromptBanner
+                                    ? L10n.t("已复制 AI 提示词", "Prompt Copied")
+                                    : L10n.t("复制 AI 生成提示词", "Copy AI Prompt"),
+                                systemImage: copiedPromptBanner ? "checkmark" : "sparkles"
+                            )
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help(L10n.t(
+                            "复制标准 OpenProxy 规则 JSON 格式提示词，发给任意 AI 即可自动生成可导入的规则",
+                            "Copies the OpenProxy rule JSON schema prompt so any AI can generate valid importable rules"
+                        ))
+
+                        Spacer()
+
+                        if let loadedFileName {
+                            StatusPill(loadedFileName, tone: .blue, systemImage: "doc.text", compact: true)
+                        }
+                        if !rawJSONText.isEmpty || parseError != nil {
+                            Button(L10n.t("清空", "Clear")) {
+                                rawJSONText = ""
+                                loadedFileName = nil
+                                clearParsedState(error: nil)
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    // JSON Input Area
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text(L10n.t("规则 JSON 内容（支持自动剥离 Markdown ```json 代码块）", "Rule JSON Input (auto-strips Markdown ```json fences)"))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            if isParsing {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.mini)
+                                    Text(L10n.t("解析校验中…", "Validating…"))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                }
+                            } else if !parsedEntries.isEmpty {
+                                StatusPill(
+                                    L10n.t("已校验 \(parsedEntries.count) 条规则", "Validated \(parsedEntries.count) rule(s)"),
+                                    tone: .green,
+                                    systemImage: "checkmark.circle.fill",
+                                    compact: true
+                                )
+                            }
+                        }
+
+                        ZStack(alignment: .topLeading) {
+                            TextEditor(text: $rawJSONText)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .scrollContentBackground(.hidden)
+                                .padding(8)
+                                .frame(height: parsedEntries.isEmpty ? 150 : 96)
+                                .background(Color(nsColor: .textBackgroundColor))
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(
+                                            parseError != nil
+                                                ? Color(nsColor: .systemRed).opacity(0.6)
+                                                : Color(nsColor: .separatorColor).opacity(0.6),
+                                            lineWidth: 1
+                                        )
+                                )
+                                .onChange(of: rawJSONText) { _, newValue in
+                                    if suppressNextOnChangeParse {
+                                        suppressNextOnChangeParse = false
+                                        return
+                                    }
+                                    scheduleReparse(text: newValue, debounceMs: 250)
+                                }
+
+                            if rawJSONText.isEmpty {
+                                Text(L10n.t(
+                                    "点击上方「选择 JSON 文件…」，或点「复制 AI 生成提示词」让 AI 帮你生成规则后直接粘贴到这里…",
+                                    "Click \"Choose JSON File…\", or copy the AI prompt above to generate rules and paste the JSON here…"
+                                ))
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.tertiary)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 12)
+                                .allowsHitTesting(false)
+                            }
+                        }
+
+                        if let parseError {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Color(nsColor: .systemRed))
+                                    .padding(.top, 1)
+                                Text(parseError)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Color(nsColor: .systemRed))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+
+                        if let submitError {
+                            HStack(alignment: .top, spacing: 6) {
+                                Image(systemName: "xmark.octagon.fill")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Color(nsColor: .systemRed))
+                                    .padding(.top, 1)
+                                Text(submitError)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(Color(nsColor: .systemRed))
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            .padding(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color(nsColor: .systemRed).opacity(0.08))
+                            .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                    }
+
+                    // Stale Preview Banner
+                    if isPreviewStale {
+                        HStack(spacing: 8) {
+                            Image(systemName: "arrow.triangle.2.circlepath.circle.fill")
+                                .foregroundStyle(Color(nsColor: .systemOrange))
+                            Text(L10n.t(
+                                "预览期间配置或活动场景已变更，请刷新预览后再导入。",
+                                "Configuration or active profile changed while previewing. Refresh before importing."
+                            ))
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(L10n.t("刷新预览", "Refresh")) {
+                                submitError = nil
+                                scheduleReparse(text: rawJSONText, debounceMs: 0)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                        .padding(9)
+                        .background(Color(nsColor: .systemOrange).opacity(0.1))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    // Parsed Preview & Binding Controls
+                    if !parsedEntries.isEmpty {
+                        Divider()
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 10) {
+                                Text(L10n.t("同名策略", "Conflicts"))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(.secondary)
+
+                                Picker("", selection: $conflictMode) {
+                                    Text(L10n.t("独立新增（推荐）", "Add as New (Safe)")).tag(DomainRuleImportConflictMode.addAsNew)
+                                    Text(L10n.t("仅合并兼容项", "Merge Compatible")).tag(DomainRuleImportConflictMode.mergeCompatible)
+                                    Text(L10n.t("替换同名规则", "Replace Same-Name")).tag(DomainRuleImportConflictMode.replaceExisting)
+                                }
+                                .labelsHidden()
+                                .frame(width: 168)
+
+                                Menu {
+                                    Button(L10n.t("全部设为：系统默认路径（直连）", "Set All: System Default (Direct)")) {
+                                        applyBatchOutlet(.systemDefault)
+                                    }
+                                    if !viewModel.config.proxies.isEmpty {
+                                        Divider()
+                                        ForEach(viewModel.config.proxies) { proxy in
+                                            Button(L10n.t("全部设为：\(proxy.name)", "Set All: \(proxy.name)")) {
+                                                applyBatchOutlet(.proxy(proxy.id))
+                                            }
+                                        }
+                                    }
+                                    Divider()
+                                    Button(L10n.t("全部设为：拦截 (Block)", "Set All: Block")) {
+                                        applyBatchOutlet(.reject)
+                                    }
+                                } label: {
+                                    Label(L10n.t("批量指定出口", "Batch Outlet"), systemImage: "arrow.triangle.branch")
+                                }
+                                .controlSize(.small)
+
+                                Menu {
+                                    Button(L10n.t("全部设为：所有应用（全局）", "Set All: All Apps (Global)")) {
+                                        applyBatchAppScope(.global)
+                                    }
+                                    if !viewModel.config.appRules.isEmpty {
+                                        Divider()
+                                        ForEach(viewModel.config.appRules) { app in
+                                            Button(L10n.t("全部设为：仅 \(app.displayName)", "Set All: \(app.displayName) Only")) {
+                                                applyBatchAppScope(.resolved(app.id))
+                                            }
+                                        }
+                                    }
+                                } label: {
+                                    Label(L10n.t("批量指定应用", "Batch Scope"), systemImage: "app.badge")
+                                }
+                                .controlSize(.small)
+
+                                Spacer()
+                            }
+
+                            if !viewModel.config.isMasterEnabled {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "pause.circle")
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                    Text(L10n.t(
+                                        "提示：当前代理总开关处于暂停状态，导入不会自动开启总开关。",
+                                        "Note: The master switch is paused; importing saves rules without enabling the proxy."
+                                    ))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                        let plan = currentPreviewPlan
+
+                        // Per-Rule Preview Cards (LazyVStack for smooth rendering of large rule packs)
+                        LazyVStack(spacing: 8) {
+                            ForEach(parsedEntries) { entry in
+                                importPreviewRow(entry, plannedOutcome: plan?.itemOutcomes[entry.id])
+                            }
+                        }
+                    }
+                }
+                .padding(18)
+            }
+
+            Divider()
+
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(L10n.t(
+                        "已选中 \(selectedEntries.count) / \(parsedEntries.count) 条规则",
+                        "\(selectedEntries.count) of \(parsedEntries.count) rule(s) selected"
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+
+                    if unresolvedOutletCount > 0 || unresolvedAppScopeCount > 0 {
+                        Text(L10n.t(
+                            "尚有 \(unresolvedOutletCount) 条待选出口、\(unresolvedAppScopeCount) 条待绑定应用，请先完成选择",
+                            "\(unresolvedOutletCount) unbound outlet(s) and \(unresolvedAppScopeCount) unbound app scope(s) require selection"
+                        ))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(Color(nsColor: .systemOrange))
+                    }
+                }
+
+                Spacer()
+
+                Button(L10n.t("取消", "Cancel")) { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+
+                Button {
+                    applyImport()
+                } label: {
+                    if isImporting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Label(
+                            L10n.t("导入并应用 (\(selectedEntries.count))", "Import & Apply (\(selectedEntries.count))"),
+                            systemImage: "checkmark.circle.fill"
+                        )
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut(.defaultAction)
+                .disabled(!canSubmit)
+            }
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
+        }
+        .frame(width: 710, height: 620)
+        .onDisappear {
+            parseTask?.cancel()
+            promptResetTask?.cancel()
+        }
+    }
+
+    private func importPreviewRow(
+        _ entry: DomainRulePackEntry,
+        plannedOutcome: DomainRuleImportItemOutcome?
+    ) -> some View {
+        let isSelected = selectedEntryIDs.contains(entry.id)
+        let isTop = insertAtTopByEntryID[entry.id] ?? (entry.priority == .top)
+        let isExpanded = expandedEntryIDs.contains(entry.id)
+        let resolvedOutlet = outletByEntryID[entry.id]
+        let scopeState = appScopeByEntryID[entry.id] ?? .global
+
+        let outletBinding = Binding<Outlet?>(
+            get: { resolvedOutlet },
+            set: { newOutlet in
+                if let newOutlet {
+                    outletByEntryID[entry.id] = newOutlet
+                } else {
+                    outletByEntryID.removeValue(forKey: entry.id)
+                }
+            }
+        )
+
+        let scopePickerTag = Binding<String>(
+            get: {
+                switch scopeState {
+                case .global: return "__global__"
+                case .resolved(let id): return id.uuidString
+                case .needsBinding: return "__unbound__"
+                }
+            },
+            set: { newTag in
+                if newTag == "__global__" {
+                    appScopeByEntryID[entry.id] = .global
+                } else if let uuid = UUID(uuidString: newTag) {
+                    appScopeByEntryID[entry.id] = .resolved(uuid)
+                }
+            }
+        )
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 7) {
+                Toggle(
+                    "",
+                    isOn: Binding(
+                        get: { selectedEntryIDs.contains(entry.id) },
+                        set: { checked in
+                            if checked {
+                                selectedEntryIDs.insert(entry.id)
+                            } else {
+                                selectedEntryIDs.remove(entry.id)
+                            }
+                        }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .labelsHidden()
+
+                Text(entry.name)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+
+                StatusPill(
+                    L10n.t("\(entry.hostPatterns.count) 项", "\(entry.hostPatterns.count)"),
+                    tone: .gray,
+                    compact: true
+                )
+
+                StatusPill(entry.transport.displayName, tone: .gray, compact: true)
+
+                if !entry.isEnabled {
+                    StatusPill(L10n.t("停用", "Disabled"), tone: .gray, compact: true)
+                }
+
+                if entry.hasBroadCIDR {
+                    StatusPill(L10n.t("含全网段 /0", "Broad /0 CIDR"), tone: .amber, compact: true)
+                }
+
+                if let outcome = plannedOutcome {
+                    switch outcome {
+                    case .addNew:
+                        EmptyView()
+                    case .mergeCompatible:
+                        StatusPill(L10n.t("兼容合并", "Merge"), tone: .blue, compact: true)
+                    case .replaceExisting:
+                        StatusPill(L10n.t("将替换同名", "Replace"), tone: .amber, compact: true)
+                    case .incompatibleNameConflict:
+                        StatusPill(L10n.t("同名不兼容·独立新增", "Conflict · Add New"), tone: .purple, compact: true)
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                Toggle(
+                    L10n.t("置顶", "Top"),
+                    isOn: Binding(
+                        get: { isTop },
+                        set: { insertAtTopByEntryID[entry.id] = $0 }
+                    )
+                )
+                .toggleStyle(.checkbox)
+                .font(.system(size: 11))
+                .help(L10n.t("勾选后将插入规则列表最顶部，优先匹配", "Insert at the top of the rules list for highest priority"))
+
+                // Per-rule App Scope Picker (preserves scoped rules and flags unresolved scopes)
+                Picker("", selection: scopePickerTag) {
+                    if case .needsBinding(let missingScope) = scopeState {
+                        Text(L10n.t("⚠ 待绑定(\(missingScope))", "⚠ Bind (\(missingScope))")).tag("__unbound__")
+                        Divider()
+                    }
+                    Text(L10n.t("所有应用", "All Apps")).tag("__global__")
+                    if !viewModel.config.appRules.isEmpty {
+                        Divider()
+                        ForEach(viewModel.config.appRules) { app in
+                            Text(verbatim: app.displayName).tag(app.id.uuidString)
+                        }
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 122)
+
+                // Per-rule Outlet Picker (flags unbound hints instead of silently falling back)
+                Picker("", selection: outletBinding) {
+                    if resolvedOutlet == nil {
+                        let hintText = entry.outletHint ?? "defaultProxy"
+                        Text(L10n.t("⚠ 待选出口(\(hintText))", "⚠ Pick Outlet (\(hintText))")).tag(Outlet?.none)
+                        Divider()
+                    }
+                    Text(L10n.t("系统默认（直连）", "System Default")).tag(Optional(Outlet.systemDefault))
+                    if !viewModel.config.proxies.isEmpty {
+                        Divider()
+                        ForEach(viewModel.config.proxies) { proxy in
+                            Text(verbatim: proxy.name).tag(Optional(Outlet.proxy(proxy.id)))
+                        }
+                    }
+                    Divider()
+                    Text(L10n.t("拦截 (Block)", "Block")).tag(Optional(Outlet.reject))
+                }
+                .labelsHidden()
+                .frame(width: 162)
+            }
+
+            HStack(alignment: .top, spacing: 8) {
+                let previewText = isExpanded
+                    ? entry.hostPatterns.joined(separator: ", ")
+                    : (entry.hostPatterns.prefix(6).joined(separator: ", ") + (entry.hostPatterns.count > 6 ? ", …" : ""))
+                Text(previewText)
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(isExpanded ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: isExpanded)
+
+                if entry.hostPatterns.count > 6 {
+                    Button(isExpanded ? L10n.t("收起", "Less") : L10n.t("展开全部", "All")) {
+                        if isExpanded {
+                            expandedEntryIDs.remove(entry.id)
+                        } else {
+                            expandedEntryIDs.insert(entry.id)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                }
+
+                if !entry.ports.isEmpty {
+                    Text(L10n.t(
+                        "端口：\(entry.ports.map(String.init).joined(separator: ", "))",
+                        "Ports: \(entry.ports.map(String.init).joined(separator: ", "))"
+                    ))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.leading, 24)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(isSelected ? Color.accentColor.opacity(0.06) : Color(nsColor: .controlBackgroundColor).opacity(0.42))
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    (isSelected && (resolvedOutlet == nil || { if case .needsBinding = scopeState { return true }; return false }()))
+                        ? Color(nsColor: .systemOrange).opacity(0.65)
+                        : (isSelected ? Color.accentColor.opacity(0.38) : Color(nsColor: .separatorColor).opacity(0.4)),
+                    lineWidth: 1
+                )
+        )
+    }
+
+    private func clearParsedState(error: String?) {
+        parseTask?.cancel()
+        isParsing = false
+        parsedEntries = []
+        selectedEntryIDs = []
+        outletByEntryID = [:]
+        appScopeByEntryID = [:]
+        insertAtTopByEntryID = [:]
+        expandedEntryIDs = []
+        parseError = error
+        submitError = nil
+    }
+
+    private func chooseJSONFile() {
+        let panel = NSOpenPanel()
+        panel.title = L10n.t("选择 OpenProxy 规则 JSON 文件", "Choose OpenProxy Rules JSON File")
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.json, .plainText]
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+
+        parseTask?.cancel()
+        isParsing = true
+        submitError = nil
+        let isEnglish = LanguageManager.shared.isEnglish
+
+        parseTask = Task {
+            do {
+                let data = try await Task.detached(priority: .userInitiated) {
+                    try BoundedFileReader.read(url: url, maxBytes: DomainRulePackCodec.maxPayloadBytes)
+                }.value
+                guard !Task.isCancelled else { return }
+                guard let text = String(data: data, encoding: .utf8) else {
+                    clearParsedState(error: L10n.t("文件不是有效的 UTF-8 文本", "File is not valid UTF-8 text"))
+                    return
+                }
+                loadedFileName = url.lastPathComponent
+                if rawJSONText != text {
+                    suppressNextOnChangeParse = true
+                    rawJSONText = text
+                }
+                scheduleReparse(text: text, debounceMs: 0)
+            } catch let packError as DomainRulePackError {
+                guard !Task.isCancelled else { return }
+                loadedFileName = nil
+                clearParsedState(error: packError.localizedDescription(isEnglish: isEnglish))
+            } catch {
+                guard !Task.isCancelled else { return }
+                loadedFileName = nil
+                clearParsedState(error: L10n.t(
+                    "读取文件失败：\(error.localizedDescription)",
+                    "Failed to read file: \(error.localizedDescription)"
+                ))
+            }
+        }
+    }
+
+    private func pasteFromClipboard() {
+        guard let text = NSPasteboard.general.string(forType: .string), !text.isEmpty else {
+            clearParsedState(error: L10n.t("剪贴板为空，没有可粘贴的文本", "Clipboard is empty"))
+            return
+        }
+        guard text.utf8.count <= DomainRulePackCodec.maxPayloadBytes else {
+            let err = DomainRulePackError.payloadTooLarge(maxBytes: DomainRulePackCodec.maxPayloadBytes)
+            clearParsedState(error: err.localizedDescription(isEnglish: LanguageManager.shared.isEnglish))
+            return
+        }
+        loadedFileName = nil
+        if rawJSONText != text {
+            suppressNextOnChangeParse = true
+            rawJSONText = text
+        }
+        scheduleReparse(text: text, debounceMs: 0)
+    }
+
+    private func copyAIPromptToClipboard() {
+        let prompt = DomainRulePackCodec.aiPromptTemplate(isEnglish: LanguageManager.shared.isEnglish)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(prompt, forType: .string)
+        copiedPromptBanner = true
+        viewModel.showToast(L10n.t(
+            "已复制 AI 规则生成提示词，发给任意 AI 后粘贴结果即可导入",
+            "Copied AI rule prompt — send it to any AI and paste the generated JSON here"
+        ))
+        promptResetTask?.cancel()
+        promptResetTask = Task {
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled else { return }
+            copiedPromptBanner = false
+        }
+    }
+
+    private func scheduleReparse(text: String, debounceMs: Int) {
+        parseTask?.cancel()
+        submitError = nil
+
+        let trimmedEmpty = text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        guard !trimmedEmpty else {
+            clearParsedState(error: nil)
+            return
+        }
+
+        if text.utf8.count > DomainRulePackCodec.maxPayloadBytes {
+            let err = DomainRulePackError.payloadTooLarge(maxBytes: DomainRulePackCodec.maxPayloadBytes)
+            clearParsedState(error: err.localizedDescription(isEnglish: LanguageManager.shared.isEnglish))
+            return
+        }
+
+        parseGeneration &+= 1
+        let gen = parseGeneration
+        let isEnglish = LanguageManager.shared.isEnglish
+        isParsing = true
+
+        parseTask = Task {
+            if debounceMs > 0 {
+                try? await Task.sleep(for: .milliseconds(debounceMs))
+            }
+            guard !Task.isCancelled else { return }
+            let result: Result<[DomainRulePackEntry], Error> = await Task.detached(priority: .userInitiated) {
+                Result { try DomainRulePackCodec.decode(from: text) }
+            }.value
+            guard !Task.isCancelled, gen == parseGeneration else { return }
+            isParsing = false
+
+            switch result {
+            case .success(let entries):
+                parsedEntries = entries
+                parseError = nil
+                previewRevision = viewModel.config.revision
+                previewActiveProfileID = viewModel.config.activeProfileID
+                selectedEntryIDs = Set(entries.map(\.id))
+                expandedEntryIDs = []
+                var nextOutlets: [UUID: Outlet] = [:]
+                var nextScopes: [UUID: ResolvedAppScope] = [:]
+                var nextTop: [UUID: Bool] = [:]
+                for entry in entries {
+                    if case .resolved(let outlet) = DomainRulePackCodec.resolveOutletHint(
+                        entry.outletHint,
+                        proxies: viewModel.config.proxies,
+                        defaultProxyID: viewModel.config.defaultProxy?.id
+                    ) {
+                        nextOutlets[entry.id] = outlet
+                    }
+                    nextScopes[entry.id] = DomainRulePackCodec.resolveAppScope(
+                        entry.appScope,
+                        appRules: viewModel.config.appRules
+                    )
+                    nextTop[entry.id] = (entry.priority == .top)
+                }
+                outletByEntryID = nextOutlets
+                appScopeByEntryID = nextScopes
+                insertAtTopByEntryID = nextTop
+            case .failure(let error):
+                let message: String
+                if let packError = error as? DomainRulePackError {
+                    message = packError.localizedDescription(isEnglish: isEnglish)
+                } else {
+                    message = error.localizedDescription
+                }
+                clearParsedState(error: message)
+            }
+        }
+    }
+
+    private func applyBatchOutlet(_ outlet: Outlet) {
+        for entry in parsedEntries where selectedEntryIDs.contains(entry.id) {
+            outletByEntryID[entry.id] = outlet
+        }
+    }
+
+    private func applyBatchAppScope(_ scope: ResolvedAppScope) {
+        for entry in parsedEntries where selectedEntryIDs.contains(entry.id) {
+            appScopeByEntryID[entry.id] = scope
+        }
+    }
+
+    private func buildImportItems() -> [DomainRuleImportPlanItem] {
+        selectedEntries.compactMap { entry in
+            guard let outlet = outletByEntryID[entry.id] else { return nil }
+            let scope = appScopeByEntryID[entry.id] ?? .global
+            if case .needsBinding = scope { return nil }
+            let isTop = insertAtTopByEntryID[entry.id] ?? (entry.priority == .top)
+            return DomainRuleImportPlanItem(
+                entry: entry,
+                outlet: outlet,
+                appRuleID: scope.resolvedAppRuleID,
+                insertAtTop: isTop
+            )
+        }
+    }
+
+    private func applyImport() {
+        let items = buildImportItems()
+        guard !items.isEmpty, items.count == selectedEntries.count else { return }
+        isImporting = true
+        submitError = nil
+        Task {
+            let outcome = await viewModel.importDomainRules(
+                items,
+                conflictMode: conflictMode,
+                expectedRevision: previewRevision,
+                expectedActiveProfileID: previewActiveProfileID
+            )
+            isImporting = false
+            switch outcome {
+            case .applied:
+                dismiss()
+            case .savedPendingSync(_, _, _, let reason):
+                submitError = reason
+            case .failed(let reason):
+                submitError = reason
+            }
+        }
     }
 }

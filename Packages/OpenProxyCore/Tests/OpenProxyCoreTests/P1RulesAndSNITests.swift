@@ -6,11 +6,11 @@ import Testing
 struct P1DomainRulesTests {
     @Test("Exact domains, suffix boundaries, wildcard apex, case and trailing dot")
     func domains() {
-        for pattern in ["*.ChatGPT.com.", ".chatgpt.com"] {
-            for host in ["chatgpt.com", "a.ChatGPT.com.", "a.b.chatgpt.com"] {
+        for pattern in ["*.Example.com.", ".example.com"] {
+            for host in ["example.com", "a.Example.com.", "a.b.example.com"] {
                 #expect(DomainPatternMatcher.matches(pattern: pattern, hostname: host, ip: nil))
             }
-            for host in ["evilchatgpt.com", "chatgpt.com.evil", "a..chatgpt.com", "chatgpt.com\0", ""] {
+            for host in ["not-example.com", "example.com.invalid", "a..example.com", "example.com\0", ""] {
                 #expect(!DomainPatternMatcher.matches(pattern: pattern, hostname: host, ip: nil))
             }
         }
@@ -81,7 +81,7 @@ struct P1SNITests {
 
     @Test("TLS 1.2/1.3 ClientHello, fragmented handshake headers and records, all TCP splits")
     func splitClientHello() {
-        let serverName = sni("Api.ChatGPT.com")
+        let serverName = sni("Api.Example.com")
         let hello = clientHello(extensions: versions + serverName + groups)
         let fragmented = tlsRecord(Array(hello.prefix(2))) + tlsRecord(Array(hello[2..<70]))
             + tlsRecord(Array(hello.dropFirst(70)))
@@ -89,15 +89,15 @@ struct P1SNITests {
             for n in 0..<bytes.count {
                 #expect(TLSSNIExtractor.extractHostname(from: bytes.prefix(n)) == .needMoreBytes, "split \(n)")
             }
-            #expect(TLSSNIExtractor.extractHostname(from: bytes) == .found("api.chatgpt.com"))
+            #expect(TLSSNIExtractor.extractHostname(from: bytes) == .found("api.example.com"))
             let slice = (Data([0, 0]) + bytes + Data([0x17, 3, 3])).dropFirst(2)
-            #expect(TLSSNIExtractor.extractHostname(from: slice) == .found("api.chatgpt.com"))
+            #expect(TLSSNIExtractor.extractHostname(from: slice) == .found("api.example.com"))
         }
     }
 
     @Test("Complete malformed fields cannot borrow bytes from another extension or record")
     func malformedTLS() {
-        let valid = sni("chatgpt.com")
+        let valid = sni("example.com")
         for index in [2, 4, 7] { // extension, server_name_list, host_name
             var bad = valid
             bad[index] = 0xff
@@ -131,12 +131,12 @@ struct P1SNITests {
 
     @Test("HTTP headers split anywhere, mixed case, OWS, ports, IPv6 and binary body")
     func httpHost() {
-        let request = Data("POST /path HTTP/1.1\r\nX-Host: wrong\r\nhOsT:\tApi.ChatGPT.com.:8080 \r\n\r\n".utf8)
+        let request = Data("POST /path HTTP/1.1\r\nX-Host: wrong\r\nhOsT:\tApi.Example.com.:8080 \r\n\r\n".utf8)
         for n in 0..<request.count {
             #expect(TLSSNIExtractor.extractHostname(from: request.prefix(n)) == .needMoreBytes, "split \(n)")
         }
         let slice = (Data([0, 0]) + request + Data([0xff, 0])).dropFirst(2)
-        #expect(TLSSNIExtractor.extractHostname(from: slice) == .found("api.chatgpt.com"))
+        #expect(TLSSNIExtractor.extractHostname(from: slice) == .found("api.example.com"))
         let ipv6 = Data("GET / HTTP/1.0\r\nHost: [2001:0DB8::1]:80\r\n\r\n".utf8)
         #expect(TLSSNIExtractor.extractHostname(from: ipv6) == .found("2001:db8::1"))
         let custom = Data("CHECKOUT /resource HTTP/1.1\r\nHost: example.org\r\n\r\n".utf8)
@@ -186,20 +186,20 @@ struct P1RulesTests {
     @Test("QUIC fallback is restricted to the selected app and UDP port 443")
     func quic() {
         let selected = browser
-        var wechat = AppRule(displayName: "WeChat", target: .signingIdentifier("com.tencent.xinWeChat"),
-                             outlet: .proxy(http.id), protocolPolicy: .blockUDP443, isEnabled: false)
+        var messenger = AppRule(displayName: "ExampleMessenger", target: .signingIdentifier("com.example.messenger"),
+                                outlet: .proxy(http.id), protocolPolicy: .blockUDP443, isEnabled: false)
         let scoped = DomainRule(name: "Only Browser", appRuleID: selected.id, hostPatterns: ["203.0.113.0/24"],
                                 transport: .udp, outlet: .reject, isEnabled: false)
-        let settings = config([selected, wechat], [scoped])
+        let settings = config([selected, messenger], [scoped])
         #expect(evaluate(settings, transport: .udp).verdict == .reject(selected.id, .udpBlockedForQUICFallback))
         #expect(evaluate(settings, port: 80, transport: .udp).verdict == .passthrough(.udpNotManagedInP0))
         #expect(evaluate(settings).verdict == .relay(socks.id, selected.id))
-        #expect(evaluate(settings, app: "com.tencent.xinWeChat", transport: .udp).verdict == .passthrough(.noMatchingRule))
+        #expect(evaluate(settings, app: "com.example.messenger", transport: .udp).verdict == .passthrough(.noMatchingRule))
         #expect(evaluate(config([]), transport: .udp).verdict == .passthrough(.noMatchingRule))
-        wechat.isEnabled = true
-        wechat.protocolPolicy = .tcpOnly
-        let tcpOnly = config([selected, wechat])
-        #expect(evaluate(tcpOnly, app: "com.tencent.xinWeChat", transport: .udp).verdict == .passthrough(.udpNotManagedInP0))
+        messenger.isEnabled = true
+        messenger.protocolPolicy = .tcpOnly
+        let tcpOnly = config([selected, messenger])
+        #expect(evaluate(tcpOnly, app: "com.example.messenger", transport: .udp).verdict == .passthrough(.udpNotManagedInP0))
     }
 
     @Test("SOCKS UDP, HTTP rejection, and explicit UDP domain overrides")
@@ -213,7 +213,7 @@ struct P1RulesTests {
                              ports: [53], transport: .udp, outlet: .proxy(socks.id))
         let scoped = config([app], [dns])
         #expect(evaluate(scoped, port: 53, transport: .udp).verdict == .relay(socks.id, dns.id))
-        #expect(evaluate(scoped, app: "com.tencent.xinWeChat", port: 53, transport: .udp).verdict == .passthrough(.noMatchingRule))
+        #expect(evaluate(scoped, app: "com.example.messenger", port: 53, transport: .udp).verdict == .passthrough(.noMatchingRule))
         #expect(evaluate(scoped, port: 53).verdict == .relay(http.id, app.id))
         let global = DomainRule(name: "UDP", hostPatterns: ["203.0.113.8"], transport: .udp, outlet: .proxy(http.id))
         #expect(evaluate(config([], [global]), transport: .udp).verdict == .reject(global.id, .udpUnsupportedByHTTPProxy))
@@ -223,25 +223,25 @@ struct P1RulesTests {
     func orderedSites() {
         let app = browser
         let other = AppRule(displayName: "Other", target: .signingIdentifier("org.other"), outlet: .proxy(http.id))
-        let site = DomainRule(name: "Chat", appRuleID: app.id, hostPatterns: ["other.org", "*.chatgpt.com"],
+        let site = DomainRule(name: "Site", appRuleID: app.id, hostPatterns: ["other.example.org", "*.example.com"],
                               ports: [80, 443], transport: .tcp, outlet: .proxy(http.id))
-        let global = DomainRule(name: "Global", hostPatterns: ["*.chatgpt.com"], outlet: .systemDefault)
+        let global = DomainRule(name: "Global", hostPatterns: ["*.example.com"], outlet: .systemDefault)
         let filters = [
-            DomainRule(name: "Off", hostPatterns: ["*.chatgpt.com"], outlet: .reject, isEnabled: false),
-            DomainRule(name: "Unknown app", appRuleID: UUID(), hostPatterns: ["*.chatgpt.com"], outlet: .reject),
-            DomainRule(name: "Port", hostPatterns: ["*.chatgpt.com"], ports: [8443], outlet: .reject),
-            DomainRule(name: "UDP", hostPatterns: ["*.chatgpt.com"], transport: .udp, outlet: .reject)
+            DomainRule(name: "Off", hostPatterns: ["*.example.com"], outlet: .reject, isEnabled: false),
+            DomainRule(name: "Unknown app", appRuleID: UUID(), hostPatterns: ["*.example.com"], outlet: .reject),
+            DomainRule(name: "Port", hostPatterns: ["*.example.com"], ports: [8443], outlet: .reject),
+            DomainRule(name: "UDP", hostPatterns: ["*.example.com"], transport: .udp, outlet: .reject)
         ]
         let settings = config([app, other], filters + [site, global])
-        let result = evaluate(settings, host: "a.ChatGPT.com.")
+        let result = evaluate(settings, host: "a.Example.com.")
         #expect(result.verdict == .relay(http.id, site.id))
         #expect(result.matchedRuleName == site.name)
         #expect(evaluate(settings, host: "www.example").verdict == .relay(socks.id, app.id))
         #expect(evaluate(settings, app: "org.other", host: "www.example").verdict == .relay(http.id, other.id))
-        #expect(evaluate(settings, host: "chatgpt.com", port: 8443).verdict == .reject(filters[2].id, .rejectedByRule))
-        #expect(evaluate(settings, host: "chatgpt.com", transport: .udp).verdict == .reject(filters[3].id, .rejectedByRule))
+        #expect(evaluate(settings, host: "example.com", port: 8443).verdict == .reject(filters[2].id, .rejectedByRule))
+        #expect(evaluate(settings, host: "example.com", transport: .udp).verdict == .reject(filters[3].id, .rejectedByRule))
         for id in ["org.other", "org.unlisted"] {
-            let direct = evaluate(settings, app: id, host: "chatgpt.com")
+            let direct = evaluate(settings, app: id, host: "example.com")
             #expect(direct.verdict == .passthrough(.explicitSystemDefaultRule))
             #expect(direct.matchedRuleName == global.name)
         }
@@ -251,7 +251,7 @@ struct P1RulesTests {
     @Test("Inspect only for unresolved eligible names, preserving order before and after SNI")
     func inspectSNI() {
         let app = browser
-        var site = DomainRule(name: "Chat", appRuleID: app.id, hostPatterns: ["*.chatgpt.com"], outlet: .proxy(http.id))
+        var site = DomainRule(name: "Site", appRuleID: app.id, hostPatterns: ["*.example.com"], outlet: .proxy(http.id))
         let ip = DomainRule(name: "IP", hostPatterns: ["203.0.113.0/24"], outlet: .reject)
         let settings = config([app], [site])
         #expect(evaluate(settings).verdict == .inspectSNI(fallbackOutlet: app.outlet, appRuleID: app.id))
@@ -263,7 +263,7 @@ struct P1RulesTests {
         #expect(evaluate(firstIP).verdict == .reject(ip.id, .rejectedByRule))
         let firstName = config([app], [site, ip])
         #expect(evaluate(firstName).verdict == .inspectSNI(fallbackOutlet: .reject, appRuleID: app.id))
-        let bytes = tlsRecord(clientHello(extensions: sni("api.chatgpt.com")))
+        let bytes = tlsRecord(clientHello(extensions: sni("api.example.com")))
         guard case .found(let host) = TLSSNIExtractor.extractHostname(from: bytes) else {
             Issue.record("Missing ClientHello name")
             return
@@ -315,13 +315,13 @@ struct P1RulesTests {
     @Test("Dry run reuses live decisions, labels, IP scope and unknown-name caveats")
     func dryRun() {
         let app = browser
-        let site = DomainRule(name: "Chat", appRuleID: app.id, hostPatterns: ["*.chatgpt.com"], outlet: .proxy(http.id))
+        let site = DomainRule(name: "Site", appRuleID: app.id, hostPatterns: ["*.example.com"], outlet: .proxy(http.id))
         let settings = config([app], [site])
         func preview(_ host: String, _ transport: TransportProtocol = .tcp) -> DryRunResult {
             DryRunEvaluator.evaluate(config: settings, request: DryRunRequest(appName: "browser", host: host, transport: transport))
         }
-        let named = preview("a.chatgpt.com")
-        #expect(named.decision == evaluate(settings, host: "a.chatgpt.com", ip: nil))
+        let named = preview("a.example.com")
+        #expect(named.decision == evaluate(settings, host: "a.example.com", ip: nil))
         #expect(named.outletLabel == http.name)
         #expect(named.destinationScope == .publicInternet)
         #expect(!named.unknownHostnameCaveat)

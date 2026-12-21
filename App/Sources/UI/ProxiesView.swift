@@ -137,8 +137,8 @@ public struct ProxiesView: View {
                     .font(.system(size: 14, weight: .semibold))
 
                 Text(L10n.t(
-                    "添加 SOCKS5、HTTP CONNECT、托管 SSH、Hysteria 2（UDP 抗高丢包）或 VLESS + REALITY（TCP 防探测）代理后，可按应用或域名精准分流，并支持故障转移与月度限额熔断。",
-                    "Add SOCKS5, HTTP CONNECT, managed SSH, Hysteria 2 (UDP), or VLESS + REALITY (TCP) upstreams for per-app/per-domain routing with failover and monthly quota circuit breaking."
+                    "添加 SOCKS5、HTTP CONNECT、托管 SSH、Hysteria 2（UDP）或 VLESS + REALITY（TCP / TLS 1.3）代理后，可按应用或域名精准分流，并支持故障转移与月度限额熔断。",
+                    "Add SOCKS5, HTTP CONNECT, managed SSH, Hysteria 2 (UDP), or VLESS + REALITY (TCP / TLS 1.3) upstreams for per-app/per-domain routing with failover and monthly quota circuit breaking."
                 ))
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
@@ -1058,7 +1058,7 @@ private struct ProxyEditorSheet: View {
     @State private var vlessServerHost: String = ""
     @State private var vlessServerPortText: String = "443"
     @State private var vlessUUID: String = ""
-    @State private var vlessSNI: String = "www.microsoft.com"
+    @State private var vlessSNI: String = ""
     @State private var vlessPublicKey: String = ""
     @State private var vlessShortID: String = ""
     @State private var vlessFingerprint: String = "chrome"
@@ -1253,12 +1253,12 @@ private struct ProxyEditorSheet: View {
                             fieldLabel(L10n.t("显示名称", "Name"))
                             TextField(
                                 editorMode == .hysteria2
-                                    ? L10n.t("例如：GCP 美西 Hysteria 2", "e.g. GCP US-West Hysteria 2")
+                                    ? L10n.t("例如：云节点 A Hysteria 2", "e.g. Cloud Region A Hysteria 2")
                                     : (editorMode == .vlessReality
-                                        ? L10n.t("例如：GCP 美西 VLESS-REALITY", "e.g. GCP US-West VLESS-REALITY")
+                                        ? L10n.t("例如：云节点 A VLESS-REALITY", "e.g. Cloud Region A VLESS-REALITY")
                                         : (editorMode == .sshTunnel
-                                            ? L10n.t("例如：GCP 美西 SSH", "e.g. GCP US-West SSH")
-                                            : L10n.t("例如：本地 SOCKS5 / 公司内网 HTTP", "e.g. Local SOCKS5 / Corporate HTTP"))),
+                                            ? L10n.t("例如：云节点 A SSH", "e.g. Cloud Region A SSH")
+                                            : L10n.t("例如：本地 SOCKS5 / 内网 HTTP", "e.g. Local SOCKS5 / Internal HTTP"))),
                                 text: $name
                             )
                             .textFieldStyle(.roundedBorder)
@@ -1286,10 +1286,10 @@ private struct ProxyEditorSheet: View {
                                     case .sshTunnel:
                                         StatusPill(L10n.t("托管 SSH · 仅 TCP", "Managed SSH · TCP Only"), tone: .green, compact: true)
                                     case .hysteria2:
-                                        StatusPill(L10n.t("QUIC / UDP · 抗高丢包", "QUIC / UDP · High-Loss Boost"), tone: .purple, compact: true)
+                                        StatusPill(L10n.t("QUIC / UDP 隧道", "QUIC / UDP Tunnel"), tone: .purple, compact: true)
                                         StatusPill(L10n.t("本地 SOCKS5 (TCP+UDP)", "Local SOCKS5 (TCP+UDP)"), tone: .gray, compact: true)
                                     case .vlessReality:
-                                        StatusPill(L10n.t("TLS 1.3 REALITY · 极致防探测", "TLS 1.3 REALITY · Stealth"), tone: .blue, compact: true)
+                                        StatusPill(L10n.t("TLS 1.3 REALITY · TCP", "TLS 1.3 REALITY · TCP"), tone: .blue, compact: true)
                                         StatusPill(L10n.t("本地 SOCKS5 (TCP+UDP)", "Local SOCKS5 (TCP+UDP)"), tone: .gray, compact: true)
                                     }
                                 }
@@ -1517,7 +1517,7 @@ private struct ProxyEditorSheet: View {
 
                             GridRow {
                                 fieldLabel("REALITY SNI")
-                                TextField("www.microsoft.com", text: $vlessSNI)
+                                TextField("server.example.com", text: $vlessSNI)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(size: 12, design: .monospaced))
                             }
@@ -2061,7 +2061,7 @@ private struct ProxyEditorSheet: View {
             vlessServerHost = ""
             vlessServerPortText = "443"
             vlessUUID = ""
-            vlessSNI = "www.microsoft.com"
+            vlessSNI = ""
             vlessPublicKey = ""
             vlessShortID = ""
             vlessFingerprint = "chrome"
@@ -2093,7 +2093,7 @@ private struct ProxyEditorSheet: View {
             vlessServerHost = ""
             vlessServerPortText = "443"
             vlessUUID = ""
-            vlessSNI = "www.microsoft.com"
+            vlessSNI = ""
             vlessPublicKey = ""
             vlessShortID = ""
             vlessFingerprint = "chrome"

@@ -126,8 +126,8 @@ public struct SettingsView: View {
                         Text(L10n.t("新建限额时的默认统计口径", "Default Quota Accounting Mode"))
                             .font(.system(size: 12.5, weight: .medium))
                         Text(L10n.t(
-                            "单代理可在编辑页独立切换；GCP 出站计费场景可选「仅下行」，保守控流可选「总流量」",
-                            "Overridable per proxy; choose Download Only for GCP egress billing or Total for conservative caps"
+                            "单代理可在编辑页独立切换；云服务出站计费场景可选「仅下行」，保守控流可选「总流量」",
+                            "Overridable per proxy; choose Download Only for cloud egress billing or Total for conservative caps"
                         ))
                             .font(.system(size: 11.5))
                             .foregroundStyle(.secondary)
@@ -150,7 +150,7 @@ public struct SettingsView: View {
                         )
                     ) {
                         Text(L10n.t("总流量（上行+下行）", "Total (Up+Down)")).tag(TrafficQuotaDirection.total)
-                        Text(L10n.t("仅下行（GCP）", "Download Only")).tag(TrafficQuotaDirection.downloadOnly)
+                        Text(L10n.t("仅下行（出站计费）", "Download Only")).tag(TrafficQuotaDirection.downloadOnly)
                     }
                     .pickerStyle(.segmented)
                     .labelsHidden()
@@ -510,16 +510,20 @@ public struct SettingsView: View {
         panel.allowedContentTypes = [.json]
 
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let data = try Data(contentsOf: url)
-            Task {
+        Task {
+            do {
+                let data = try await Task.detached(priority: .userInitiated) {
+                    try BoundedFileReader.read(url: url, maxBytes: 2 * 1024 * 1024)
+                }.value
                 await viewModel.importConfig(from: data)
+            } catch let packError as DomainRulePackError {
+                viewModel.bannerErrorMessage = packError.localizedDescription(isEnglish: LanguageManager.shared.isEnglish)
+            } catch {
+                viewModel.bannerErrorMessage = L10n.t(
+                    "读取配置文件失败：\(error.localizedDescription)",
+                    "Failed to read configuration file: \(error.localizedDescription)"
+                )
             }
-        } catch {
-            viewModel.bannerErrorMessage = L10n.t(
-                "读取配置文件失败：\(error.localizedDescription)",
-                "Failed to read configuration file: \(error.localizedDescription)"
-            )
         }
     }
 

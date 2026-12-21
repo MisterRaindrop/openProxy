@@ -6,7 +6,7 @@ OpenProxy is currently in pre-1.0 active development. Security fixes are applied
 
 | Version | Supported |
 | ------- | --------- |
-| `main` (`0.1.x`) | Yes |
+| `main` (`0.2.x`) | Yes |
 
 ## Reporting a Vulnerability
 
@@ -28,7 +28,7 @@ We aim to acknowledge reports within 72 hours and coordinate disclosure once a f
 
 OpenProxy is designed around the following security boundaries:
 
-- **In-Memory Extension Credentials**: Proxy passwords are stored in the user's macOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) and delivered to the System Extension strictly in memory. They are never written to `providerConfiguration`, disk configuration files, or exported JSON.
+- **In-Memory Extension Credentials**: Proxy passwords and managed tunnel secrets are stored long-term in the user's macOS Keychain (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`) and delivered to the System Extension strictly in memory. They are never written to `providerConfiguration`, `routing.json`, or exported JSON. Ephemeral `0o600` runtime config files required by external `sing-box` child processes are unlinked on stop/shutdown and swept on startup.
 - **Credential-Isolated Imports & Edits**: Imported JSON files have `credentialKey` stripped and `allowPlaintextRemoteAuth` reset to `false`. Changing a proxy's host, port, or protocol invalidates prior consent and prevents silent credential reuse.
 - **Zero TLS Decryption**: OpenProxy never installs a root CA and never decrypts HTTPS payloads. Domain matching uses `remoteHostname` or bounded plaintext TLS ClientHello SNI / HTTP `Host` inspection with raw byte replay.
 - **Local IPC Validation**: Extension IPC messages enforce a 2 MiB size cap, protocol version matching, session ID and monotonic revision checks, and owner UID verification.

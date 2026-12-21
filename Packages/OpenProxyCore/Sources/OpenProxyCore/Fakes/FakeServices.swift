@@ -246,7 +246,7 @@ public actor FakeConnectionObserver: ConnectionObserving {
                 signingIdentifier: "com.apple.Safari",
                 processPath: "/Applications/Safari.app/Contents/MacOS/Safari",
                 transport: .tcp,
-                destination: "apple.com:443",
+                destination: "example.org:443",
                 destinationSource: "remoteHostname",
                 action: .systemDefault,
                 outletLabel: "System Default",

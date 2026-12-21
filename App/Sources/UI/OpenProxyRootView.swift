@@ -299,10 +299,18 @@ public struct OpenProxyRootView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
             Spacer()
-            Text("v0.2")
+            Text(verbatim: Self.appVersionLabel)
                 .font(.system(size: 10.5, design: .monospaced))
                 .foregroundStyle(.tertiary)
         }
+    }
+
+    private static var appVersionLabel: String {
+        if let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+           !shortVersion.isEmpty {
+            return "v\(shortVersion)"
+        }
+        return ""
     }
 
     // MARK: - Detail Container & Guidance Banner

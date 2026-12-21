@@ -24,6 +24,10 @@ Config/LocalSigning.xcconfig
 *.provisionprofile
 *.p12
 *.cer
+*.pem
+*.key
+*.pfx
+.env
 
 # macOS
 .DS_Store

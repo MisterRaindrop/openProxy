@@ -65,6 +65,7 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
 
     public init(credentials: (any CredentialStoring)? = nil) {
         self.credentials = credentials
+        Self.cleanupStaleTempConfigs()
         let wakes = NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification)
         wakeTask.withLock { task in
             task = Task { [weak self] in
@@ -579,5 +580,16 @@ public actor SingBoxTunnelManager: SingBoxTunnelManaging {
         var len = socklen_t(MemoryLayout<Int32>.size)
         guard Darwin.getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &len) == 0 else { return false }
         return soError == 0
+    }
+
+    /// Removes any ephemeral `openproxy-singbox-*.json` runtime configs left behind by an unclean process exit.
+    private static func cleanupStaleTempConfigs() {
+        let dir = FileManager.default.temporaryDirectory
+        guard let items = try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else {
+            return
+        }
+        for url in items where url.lastPathComponent.hasPrefix("openproxy-singbox-") && url.pathExtension == "json" {
+            _ = Darwin.unlink(url.path)
+        }
     }
 }

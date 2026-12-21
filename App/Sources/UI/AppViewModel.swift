@@ -1972,7 +1972,20 @@ public final class AppViewModel {
         await persistAndApply(syncActiveProfile: false) { cfg in
             cfg.profiles.removeAll(where: { $0.id == profileID })
             if cfg.activeProfileID == profileID {
-                cfg.activeProfileID = cfg.profiles.first?.id
+                if let next = cfg.profiles.first {
+                    cfg.activeProfileID = next.id
+                    cfg.isMasterEnabled = next.isMasterEnabled
+                    cfg.appRules = next.appRules
+                    cfg.domainRules = next.domainRules
+                    let validProxyIDs = Set(cfg.proxies.map(\.id))
+                    if let defaultID = next.defaultProxyID, validProxyIDs.contains(defaultID) {
+                        for pIdx in cfg.proxies.indices {
+                            cfg.proxies[pIdx].isDefault = (cfg.proxies[pIdx].id == defaultID)
+                        }
+                    }
+                } else {
+                    cfg.activeProfileID = nil
+                }
             }
         }
         showToast(L10n.t("已删除场景「\(target.name)」", "Deleted profile \"\(target.name)\""))
@@ -2019,6 +2032,140 @@ public final class AppViewModel {
             isEdit
                 ? L10n.t("已更新规则「\(rule.name)」", "Updated rule \"\(rule.name)\"")
                 : L10n.t("已添加规则「\(rule.name)」", "Added rule \"\(rule.name)\"")
+        )
+    }
+
+    public enum DomainRuleImportOutcome: Sendable, Equatable {
+        case applied(added: Int, merged: Int, replaced: Int, masterPaused: Bool)
+        case savedPendingSync(added: Int, merged: Int, replaced: Int, reason: String)
+        case failed(reason: String)
+    }
+
+    @discardableResult
+    public func importDomainRules(
+        _ items: [DomainRuleImportPlanItem],
+        conflictMode: DomainRuleImportConflictMode = .addAsNew,
+        expectedRevision: UInt64? = nil,
+        expectedActiveProfileID: UUID? = nil
+    ) async -> DomainRuleImportOutcome {
+        guard !items.isEmpty else {
+            return .failed(reason: L10n.t("未选择任何待导入规则", "No rules selected to import"))
+        }
+        if let expectedRevision, expectedRevision != config.revision {
+            return .failed(reason: L10n.t(
+                "配置在预览期间已发生变化，请重新核对预览后再导入",
+                "Configuration changed while previewing. Refresh the preview before importing."
+            ))
+        }
+        if expectedRevision != nil && expectedActiveProfileID != config.activeProfileID {
+            return .failed(reason: L10n.t(
+                "当前场景已切换，请重新核对预览后再导入",
+                "Active profile changed. Refresh the preview before importing."
+            ))
+        }
+
+        let validProxyIDs = Set(config.proxies.map(\.id))
+        let validAppIDs = Set(config.appRules.map(\.id))
+        for item in items {
+            if case .proxy(let pid) = item.outlet, !validProxyIDs.contains(pid) {
+                return .failed(reason: L10n.t(
+                    "规则「\(item.entry.name)」绑定的代理已不存在，请重新选择出口",
+                    "The proxy bound to \"\(item.entry.name)\" no longer exists. Choose a valid outlet."
+                ))
+            }
+            if let appID = item.appRuleID, !validAppIDs.contains(appID) {
+                return .failed(reason: L10n.t(
+                    "规则「\(item.entry.name)」绑定的应用已不存在，请重新选择作用域",
+                    "The app scope bound to \"\(item.entry.name)\" no longer exists. Choose a valid scope."
+                ))
+            }
+        }
+
+        let plan = DomainRuleMergePlanner.plan(
+            existing: config.domainRules,
+            incoming: items,
+            conflictMode: conflictMode
+        )
+
+        // Ensure merged rules remain within rule-pack pattern bounds and well under the 2 MiB extension IPC cap.
+        if let oversizedRule = plan.resultingRules.first(where: { $0.hostPatterns.count > DomainRulePackCodec.maxPatternsPerRule }) {
+            return .failed(reason: L10n.t(
+                "合并后规则「\(oversizedRule.name)」的域名数量超过上限（最多 \(DomainRulePackCodec.maxPatternsPerRule) 项），请拆分为多条规则",
+                "Merged rule \"\(oversizedRule.name)\" exceeds the maximum of \(DomainRulePackCodec.maxPatternsPerRule) patterns. Split it into separate rules."
+            ))
+        }
+
+        var candidate = config
+        candidate.domainRules = plan.resultingRules
+        Self.syncActiveProfileSnapshot(in: &candidate)
+        if let encoded = try? ConfigCodec.encode(candidate), encoded.count > 1_500_000 {
+            return .failed(reason: L10n.t(
+                "合并后的配置超过系统扩展同步上限（1.5 MB），请精简或拆分规则后再导入",
+                "Merged configuration exceeds the 1.5 MB extension sync limit. Trim or split rules before importing."
+            ))
+        }
+
+        let wasMasterEnabled = config.isMasterEnabled
+        let saved = await persistAndApply { cfg in
+            cfg.domainRules = plan.resultingRules
+        }
+        guard saved else {
+            let reason = bannerErrorMessage ?? L10n.t("保存配置失败", "Failed to save configuration")
+            return .failed(reason: reason)
+        }
+
+        let summaryParts: [String] = [
+            plan.addedCount > 0 ? L10n.t("新增 \(plan.addedCount) 条", "\(plan.addedCount) added") : nil,
+            plan.mergedCount > 0 ? L10n.t("合并 \(plan.mergedCount) 条", "\(plan.mergedCount) merged") : nil,
+            plan.replacedCount > 0 ? L10n.t("替换 \(plan.replacedCount) 条", "\(plan.replacedCount) replaced") : nil,
+        ].compactMap { $0 }
+        let summaryText = summaryParts.joined(separator: "，")
+
+        if !wasMasterEnabled {
+            showToast(L10n.t(
+                "已保存规则（\(summaryText)）；当前总开关处于暂停状态，开启后生效",
+                "Saved rules (\(summaryText)). Master switch remains paused."
+            ))
+            return .applied(
+                added: plan.addedCount,
+                merged: plan.mergedCount,
+                replaced: plan.replacedCount,
+                masterPaused: true
+            )
+        }
+
+        let extensionNeedsAttention = config.hasAnyEnabledProxyRule && (!tunnelState.isRunning || appliedRevision < desiredRevision)
+        if extensionNeedsAttention {
+            let syncReason = bannerErrorMessage ?? L10n.t(
+                "规则已保存（\(summaryText)），但系统扩展当前状态为「\(tunnelState.localizedShortLabel)」，尚未实时生效",
+                "Rules saved (\(summaryText)), but the system extension is currently \"\(tunnelState.localizedShortLabel)\" and has not applied them yet"
+            )
+            showToast(L10n.t("规则已保存（\(summaryText)），待系统扩展就绪后生效", "Rules saved (\(summaryText)), pending extension activation"))
+            return .savedPendingSync(
+                added: plan.addedCount,
+                merged: plan.mergedCount,
+                replaced: plan.replacedCount,
+                reason: syncReason
+            )
+        }
+
+        showToast(L10n.t(
+            "已导入并应用规则（\(summaryText)）",
+            "Imported & applied rules (\(summaryText))"
+        ))
+        return .applied(
+            added: plan.addedCount,
+            merged: plan.mergedCount,
+            replaced: plan.replacedCount,
+            masterPaused: false
+        )
+    }
+
+    public func exportDomainRulesJSON() throws -> Data {
+        try DomainRulePackCodec.encode(
+            rules: config.domainRules,
+            proxies: config.proxies,
+            appRules: config.appRules
         )
     }
 

@@ -5,6 +5,18 @@ All notable changes to OpenProxy will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.1] - 2026-12-21
+
+### Added
+- **Portable Domain Rule Pack Import & Export (`openproxy-rules` v1)**: Import routing rules from local `.json` files or clipboard (with automatic Markdown code-fence stripping and an optional neutral AI schema prompt template) and export current domain rules as portable JSON without local UUIDs, credentials, or raw proxy hostnames (emitted as anonymous aliases such as `proxy-1`).
+- **Safe Preview, Scope Preservation & Conflict Policies**: Preserves portable per-rule app scopes on export/re-import, requires explicit local binding for unknown/ambiguous outlets or app scopes, warns on catch-all `/0` CIDRs, checks config revision/active profile consistency before committing, and supports `Add as New` (default), `Merge Compatible`, and `Replace Same-Name` modes.
+
+### Security & Hardening
+- Validate all imported and manually edited domain/wildcard/CIDR patterns with `DomainPatternMatcher.isValidPattern`, rejecting control characters, NUL bytes, bare `*`, and malformed prefixes.
+- Enforce bounded file reading (`BoundedFileReader`) before loading rule packs (512 KiB) or full configs (2 MiB) into memory, and run rule-pack file reading and JSON parsing off the main thread.
+- Remove third-party default SNI values and neutralize UI placeholders, labels, and test samples to RFC 2606 / RFC 5737 examples.
+- Sweep stale ephemeral `openproxy-singbox-*.json` temporary configs on startup after unclean exits, and render the sidebar version dynamically from `CFBundleShortVersionString`.
+
 ## [0.2.0] - 2026-12-18
 
 ### Added

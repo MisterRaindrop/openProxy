@@ -490,7 +490,7 @@ public extension TrafficQuotaDirection {
         case .total:
             return L10n.t("总流量（上行+下行）", "Total (Up + Down)")
         case .downloadOnly:
-            return L10n.t("仅下行（适合 GCP 出站）", "Download Only (GCP)")
+            return L10n.t("仅下行（云出站计费）", "Download Only (Cloud Egress)")
         }
     }
 
@@ -500,7 +500,7 @@ public extension TrafficQuotaDirection {
         case .total:
             return L10n.t("总流量口径", "Total Quota")
         case .downloadOnly:
-            return L10n.t("仅下行口径（GCP）", "Download Quota")
+            return L10n.t("仅下行口径", "Download Quota")
         }
     }
 }

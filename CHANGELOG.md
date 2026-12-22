@@ -5,6 +5,13 @@ All notable changes to OpenProxy will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.2] - 2026-12-21
+
+### Added
+- **Multi-Application Scope for Domain Rules**: Each domain rule can now target all applications (global) or any subset of configured applications (`appRuleIDs: [RuleID]`), with full backward compatibility for legacy single-`appRuleID` configs.
+- **Multi-Select Rule Editor & Import Binding**: Added a multi-select application checklist (with Select All / Clear controls and selected-count badge) in the Domain Rule editor, summarized multi-app badges with tooltips in the rules list, and multi-app selection in the Rule Pack import sheet.
+- **Portable Rule Pack `appScopes` Support**: Extended `openproxy-rules` v1 JSON export/import to support `appScopes: [...]` alongside legacy single `appScope`, with order-independent scope matching in `DomainRuleMergePlanner`.
+
 ## [0.2.1] - 2026-12-21
 
 ### Added

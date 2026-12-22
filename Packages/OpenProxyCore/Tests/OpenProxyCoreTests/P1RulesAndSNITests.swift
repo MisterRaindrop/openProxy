@@ -364,4 +364,54 @@ struct P1RulesTests {
         #expect(run("Editor", path: "/other").decision.verdict == .passthrough(.noMatchingRule))
         #expect(run("").decision.verdict == .passthrough(.unresolvedIdentity))
     }
+
+    @Test("Multi-app domain rules match all selected apps, preserve SNI inspection, and decode legacy single appRuleID JSON")
+    func multiAppDomainRuleAndLegacyCodable() throws {
+        let appA = browser
+        let appB = AppRule(displayName: "IDE", target: .signingIdentifier("org.ide"), outlet: .systemDefault)
+        let appC = AppRule(displayName: "Chat", target: .signingIdentifier("org.chat"), outlet: .systemDefault)
+
+        let multi = DomainRule(
+            name: "Dev Tools",
+            appRuleIDs: [appA.id, appB.id, appA.id],
+            hostPatterns: ["*.example.org"],
+            outlet: .proxy(http.id)
+        )
+        #expect(multi.appRuleIDs == [appA.id, appB.id])
+        #expect(!multi.isGlobalScope)
+
+        let settings = config([appA, appB, appC], [multi])
+        #expect(evaluate(settings, app: "org.browser", host: "git.example.org").verdict == .relay(http.id, multi.id))
+        #expect(evaluate(settings, app: "org.ide", host: "git.example.org").verdict == .relay(http.id, multi.id))
+        #expect(evaluate(settings, app: "org.chat", host: "git.example.org").verdict == .passthrough(.explicitSystemDefaultRule))
+        #expect(evaluate(settings, app: "org.unlisted", host: "git.example.org").verdict == .passthrough(.noMatchingRule))
+
+        // Unresolved hostname triggers SNI inspection for both selected apps, not for unselected apps
+        #expect(evaluate(settings, app: "org.browser").verdict == .inspectSNI(fallbackOutlet: appA.outlet, appRuleID: appA.id))
+        #expect(evaluate(settings, app: "org.ide").verdict == .inspectSNI(fallbackOutlet: appB.outlet, appRuleID: appB.id))
+        #expect(evaluate(settings, app: "org.chat").verdict == .passthrough(.explicitSystemDefaultRule))
+
+        // Round-trip multi-app JSON
+        let encoded = try JSONEncoder().encode(multi)
+        let roundTripped = try JSONDecoder().decode(DomainRule.self, from: encoded)
+        #expect(roundTripped.appRuleIDs == [appA.id, appB.id])
+
+        // Backward-compatible decoding of legacy single appRuleID JSON
+        let legacyJSON = """
+        {
+          "id": "\(UUID().uuidString)",
+          "name": "Legacy Rule",
+          "appRuleID": "\(appB.id.uuidString)",
+          "hostPatterns": ["legacy.example.com"],
+          "ports": [],
+          "transport": "any",
+          "outlet": { "systemDefault": {} },
+          "isEnabled": true
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(DomainRule.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.appRuleIDs == [appB.id])
+        #expect(decodedLegacy.appRuleID == appB.id)
+        #expect(!decodedLegacy.isGlobalScope)
+    }
 }

@@ -1261,9 +1261,9 @@ public final class AppViewModel {
         guard let rule = config.appRules.first(where: { $0.id == ruleID }) else { return }
         await persistAndApply { cfg in
             cfg.appRules.removeAll(where: { $0.id == ruleID })
-            // Detach domain rules scoped specifically to the removed app
-            for idx in cfg.domainRules.indices where cfg.domainRules[idx].appRuleID == ruleID {
-                cfg.domainRules[idx].appRuleID = nil
+            // Detach removed app from any domain rules referencing it
+            for idx in cfg.domainRules.indices where cfg.domainRules[idx].appRuleIDs.contains(ruleID) {
+                cfg.domainRules[idx].appRuleIDs.removeAll(where: { $0 == ruleID })
             }
         }
         if recentlyAddedRunningApp?.id == ruleID {
@@ -2073,10 +2073,10 @@ public final class AppViewModel {
                     "The proxy bound to \"\(item.entry.name)\" no longer exists. Choose a valid outlet."
                 ))
             }
-            if let appID = item.appRuleID, !validAppIDs.contains(appID) {
+            for appID in item.appRuleIDs where !validAppIDs.contains(appID) {
                 return .failed(reason: L10n.t(
                     "规则「\(item.entry.name)」绑定的应用已不存在，请重新选择作用域",
-                    "The app scope bound to \"\(item.entry.name)\" no longer exists. Choose a valid scope."
+                    "An app scope bound to \"\(item.entry.name)\" no longer exists. Choose valid app scopes."
                 ))
             }
         }
@@ -2213,6 +2213,19 @@ public final class AppViewModel {
         return config.appRules.first(where: { $0.id == appRuleID })?.displayName ?? L10n.t("指定应用", "Specific App")
     }
 
+    public func appRuleNames(for appRuleIDs: [RuleID]) -> [String] {
+        appRuleIDs.map { id in
+            config.appRules.first(where: { $0.id == id })?.displayName ?? L10n.t("已删除应用", "Removed App")
+        }
+    }
+
+    public func appScopeLabel(for appRuleIDs: [RuleID]) -> String {
+        guard !appRuleIDs.isEmpty else { return L10n.t("所有应用", "All Apps") }
+        let names = appRuleNames(for: appRuleIDs)
+        if names.count == 1 { return names[0] }
+        return L10n.t("\(names[0]) 等 \(names.count) 个应用", "\(names[0]) +\(names.count - 1)")
+    }
+
     private func cfgIndexInBounds(_ idx: Int, count: Int) -> Bool {
         idx >= 0 && idx < count
     }
@@ -2309,7 +2322,7 @@ public final class AppViewModel {
         }
 
         if config.domainRules.contains(where: {
-            $0.isEnabled && $0.outlet == .reject && $0.appRuleID == nil && $0.hostPatterns.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame })
+            $0.isEnabled && $0.outlet == .reject && $0.isGlobalScope && $0.hostPatterns.contains(where: { $0.caseInsensitiveCompare(host) == .orderedSame })
         }) {
             showToast(L10n.t("已存在针对「\(host)」的拦截规则", "A block rule for \"\(host)\" already exists"))
             return

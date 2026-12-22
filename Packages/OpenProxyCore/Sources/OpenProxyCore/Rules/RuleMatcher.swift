@@ -71,7 +71,15 @@ private struct CompiledDomainRule: Sendable {
     }
 
     func applies(to appID: RuleID?, destination: DestinationContext) -> Bool {
-        guard rule.appRuleID == nil || rule.appRuleID == appID,
+        let matchesApp: Bool
+        if rule.appRuleIDs.isEmpty {
+            matchesApp = true
+        } else if let appID {
+            matchesApp = rule.appRuleIDs.contains(appID)
+        } else {
+            matchesApp = false
+        }
+        guard matchesApp,
               rule.ports.isEmpty || rule.ports.contains(destination.port) else { return false }
         switch rule.transport {
         case .any: return true

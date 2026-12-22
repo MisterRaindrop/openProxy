@@ -17,10 +17,16 @@ public struct DomainRulePackEntry: Codable, Sendable, Equatable, Hashable, Ident
     public var transport: RuleTransportFilter
     /// Optional symbolic hint (`"systemDefault"`, `"defaultProxy"`, `"reject"`, or a file-local proxy alias like `"proxy-1"`).
     public var outletHint: String?
-    /// Optional portable app scope label (bundle identifier or app display name). `nil` means all apps (global).
-    public var appScope: String?
+    /// Optional portable app scope labels (bundle IDs or display names). Empty means all apps (global).
+    public var appScopes: [String]
     public var priority: Priority
     public var isEnabled: Bool
+
+    /// Convenience single-app accessor (`nil` when global or scoped to multiple apps).
+    public var appScope: String? {
+        get { appScopes.count == 1 ? appScopes[0] : nil }
+        set { appScopes = newValue.map { [$0] } ?? [] }
+    }
 
     public var hasBroadCIDR: Bool {
         hostPatterns.contains(where: { DomainPatternMatcher.isBroadCIDR($0) })
@@ -33,7 +39,7 @@ public struct DomainRulePackEntry: Codable, Sendable, Equatable, Hashable, Ident
         ports: [UInt16] = [],
         transport: RuleTransportFilter = .any,
         outletHint: String? = nil,
-        appScope: String? = nil,
+        appScopes: [String] = [],
         priority: Priority = .normal,
         isEnabled: Bool = true
     ) {
@@ -43,13 +49,37 @@ public struct DomainRulePackEntry: Codable, Sendable, Equatable, Hashable, Ident
         self.ports = ports
         self.transport = transport
         self.outletHint = outletHint
-        self.appScope = appScope
+        self.appScopes = appScopes
         self.priority = priority
         self.isEnabled = isEnabled
     }
 
+    public init(
+        id: UUID = UUID(),
+        name: String,
+        hostPatterns: [String],
+        ports: [UInt16] = [],
+        transport: RuleTransportFilter = .any,
+        outletHint: String? = nil,
+        appScope: String?,
+        priority: Priority = .normal,
+        isEnabled: Bool = true
+    ) {
+        self.init(
+            id: id,
+            name: name,
+            hostPatterns: hostPatterns,
+            ports: ports,
+            transport: transport,
+            outletHint: outletHint,
+            appScopes: appScope.map { [$0] } ?? [],
+            priority: priority,
+            isEnabled: isEnabled
+        )
+    }
+
     private enum CodingKeys: String, CodingKey {
-        case name, hostPatterns, ports, transport, outletHint, appScope, priority, isEnabled
+        case name, hostPatterns, ports, transport, outletHint, appScope, appScopes, priority, isEnabled
     }
 
     public init(from decoder: Decoder) throws {
@@ -60,7 +90,13 @@ public struct DomainRulePackEntry: Codable, Sendable, Equatable, Hashable, Ident
         self.ports = try c.decodeIfPresent([UInt16].self, forKey: .ports) ?? []
         self.transport = try c.decodeIfPresent(RuleTransportFilter.self, forKey: .transport) ?? .any
         self.outletHint = try c.decodeIfPresent(String.self, forKey: .outletHint)
-        self.appScope = try c.decodeIfPresent(String.self, forKey: .appScope)
+        if let list = try c.decodeIfPresent([String].self, forKey: .appScopes) {
+            self.appScopes = list
+        } else if let single = try c.decodeIfPresent(String.self, forKey: .appScope) {
+            self.appScopes = [single]
+        } else {
+            self.appScopes = []
+        }
         self.priority = try c.decodeIfPresent(Priority.self, forKey: .priority) ?? .normal
         self.isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
     }
@@ -72,7 +108,12 @@ public struct DomainRulePackEntry: Codable, Sendable, Equatable, Hashable, Ident
         try c.encode(ports, forKey: .ports)
         try c.encode(transport, forKey: .transport)
         try c.encodeIfPresent(outletHint, forKey: .outletHint)
-        try c.encodeIfPresent(appScope, forKey: .appScope)
+        if appScopes.count == 1 {
+            try c.encode(appScopes[0], forKey: .appScope)
+            try c.encode(appScopes, forKey: .appScopes)
+        } else if appScopes.count > 1 {
+            try c.encode(appScopes, forKey: .appScopes)
+        }
         try c.encode(priority, forKey: .priority)
         try c.encode(isEnabled, forKey: .isEnabled)
     }
@@ -162,18 +203,23 @@ public enum ResolvedOutletHint: Sendable, Equatable {
     }
 }
 
-/// Resolution result for an imported rule's portable `appScope`.
+/// Resolution result for an imported rule's portable `appScopes`.
 public enum ResolvedAppScope: Sendable, Equatable {
     case global
-    case resolved(RuleID)
-    case needsBinding(scope: String)
+    case resolved([RuleID])
+    case needsBinding(resolved: [RuleID], unresolved: [String])
 
-    public var resolvedAppRuleID: RuleID? {
+    public var resolvedAppRuleIDs: [RuleID] {
         switch self {
-        case .global: return nil
-        case .resolved(let id): return id
-        case .needsBinding: return nil
+        case .global: return []
+        case .resolved(let ids): return ids
+        case .needsBinding(let ids, _): return ids
         }
+    }
+
+    public var isUnbound: Bool {
+        if case .needsBinding = self { return true }
+        return false
     }
 }
 
@@ -190,14 +236,19 @@ public enum DomainRuleImportConflictMode: String, Sendable, Equatable, Hashable,
 public struct DomainRuleImportPlanItem: Sendable, Equatable {
     public let entry: DomainRulePackEntry
     public let outlet: Outlet
-    public let appRuleID: RuleID?
+    public let appRuleIDs: [RuleID]
     public let insertAtTop: Bool
 
-    public init(entry: DomainRulePackEntry, outlet: Outlet, appRuleID: RuleID? = nil, insertAtTop: Bool = false) {
+    public init(entry: DomainRulePackEntry, outlet: Outlet, appRuleIDs: [RuleID] = [], insertAtTop: Bool = false) {
         self.entry = entry
         self.outlet = outlet
-        self.appRuleID = appRuleID
+        var seen = Set<RuleID>()
+        self.appRuleIDs = appRuleIDs.filter { seen.insert($0).inserted }
         self.insertAtTop = insertAtTop
+    }
+
+    public init(entry: DomainRulePackEntry, outlet: Outlet, appRuleID: RuleID?, insertAtTop: Bool = false) {
+        self.init(entry: entry, outlet: outlet, appRuleIDs: appRuleID.map { [$0] } ?? [], insertAtTop: insertAtTop)
     }
 }
 
@@ -248,8 +299,9 @@ public enum DomainRuleMergePlanner {
 
         for item in ordered {
             let entry = item.entry
+            let incomingScopeSet = Set(item.appRuleIDs)
             let matchingIndex = rules.firstIndex { existingRule in
-                existingRule.appRuleID == item.appRuleID
+                Set(existingRule.appRuleIDs) == incomingScopeSet
                     && existingRule.name.caseInsensitiveCompare(entry.name) == .orderedSame
             }
 
@@ -263,7 +315,7 @@ public enum DomainRuleMergePlanner {
             case .mergeCompatible:
                 if let idx = matchingIndex {
                     let target = rules[idx]
-                    let compatible = target.appRuleID == item.appRuleID
+                    let compatible = Set(target.appRuleIDs) == incomingScopeSet
                         && Set(target.ports) == Set(entry.ports)
                         && target.transport == entry.transport
                         && target.outlet == item.outlet
@@ -303,7 +355,7 @@ public enum DomainRuleMergePlanner {
                     let updated = DomainRule(
                         id: target.id,
                         name: entry.name,
-                        appRuleID: item.appRuleID,
+                        appRuleIDs: item.appRuleIDs,
                         hostPatterns: entry.hostPatterns,
                         ports: entry.ports,
                         transport: entry.transport,
@@ -339,7 +391,7 @@ public enum DomainRuleMergePlanner {
     private static func makeRule(from item: DomainRuleImportPlanItem) -> DomainRule {
         DomainRule(
             name: item.entry.name,
-            appRuleID: item.appRuleID,
+            appRuleIDs: item.appRuleIDs,
             hostPatterns: item.entry.hostPatterns,
             ports: item.entry.ports,
             transport: item.entry.transport,
@@ -521,7 +573,7 @@ public enum DomainRulePackCodec {
             case .proxy(let id):
                 hint = aliasByProxyID[id] ?? "unresolved-proxy"
             }
-            let scope: String? = rule.appRuleID.map { appID in
+            let scopes: [String] = rule.appRuleIDs.map { appID in
                 appScopeByID[appID] ?? "unresolved-app"
             }
             entries.append(
@@ -531,7 +583,7 @@ public enum DomainRulePackCodec {
                     ports: rule.ports,
                     transport: rule.transport,
                     outletHint: hint,
-                    appScope: scope,
+                    appScopes: scopes,
                     priority: .normal,
                     isEnabled: rule.isEnabled
                 )
@@ -603,28 +655,47 @@ public enum DomainRulePackCodec {
         return !suffix.isEmpty && suffix.allSatisfy(\.isASCII) && suffix.allSatisfy(\.isNumber)
     }
 
-    /// Resolves an imported rule's portable `appScope` against local `AppRule`s without silently widening scope.
-    public static func resolveAppScope(_ appScope: String?, appRules: [AppRule]) -> ResolvedAppScope {
-        guard let raw = appScope?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
-            return .global
-        }
-        let matches = appRules.filter { app in
-            if app.displayName.caseInsensitiveCompare(raw) == .orderedSame { return true }
-            switch app.target {
-            case .bundlePrefix(_, let bid, let sid):
-                if let bid, bid.caseInsensitiveCompare(raw) == .orderedSame { return true }
-                if let sid, sid.caseInsensitiveCompare(raw) == .orderedSame { return true }
-                return false
-            case .signingIdentifier(let sid):
-                return sid.caseInsensitiveCompare(raw) == .orderedSame
-            case .executablePath:
-                return false
+    /// Resolves an imported rule's portable `appScopes` against local `AppRule`s without silently widening scope.
+    public static func resolveAppScopes(_ appScopes: [String], appRules: [AppRule]) -> ResolvedAppScope {
+        guard !appScopes.isEmpty else { return .global }
+        var resolvedIDs: [RuleID] = []
+        var seenResolved = Set<RuleID>()
+        var unresolved: [String] = []
+
+        for raw in appScopes {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let matches = appRules.filter { app in
+                if app.displayName.caseInsensitiveCompare(trimmed) == .orderedSame { return true }
+                switch app.target {
+                case .bundlePrefix(_, let bid, let sid):
+                    if let bid, bid.caseInsensitiveCompare(trimmed) == .orderedSame { return true }
+                    if let sid, sid.caseInsensitiveCompare(trimmed) == .orderedSame { return true }
+                    return false
+                case .signingIdentifier(let sid):
+                    return sid.caseInsensitiveCompare(trimmed) == .orderedSame
+                case .executablePath:
+                    return false
+                }
+            }
+            if matches.count == 1 {
+                if seenResolved.insert(matches[0].id).inserted {
+                    resolvedIDs.append(matches[0].id)
+                }
+            } else {
+                unresolved.append(trimmed)
             }
         }
-        if matches.count == 1 {
-            return .resolved(matches[0].id)
+
+        if unresolved.isEmpty && !resolvedIDs.isEmpty {
+            return .resolved(resolvedIDs)
         }
-        return .needsBinding(scope: raw)
+        return .needsBinding(resolved: resolvedIDs, unresolved: unresolved.isEmpty ? ["unresolved-app"] : unresolved)
+    }
+
+    /// Convenience single-scope helper wrapping `resolveAppScopes`.
+    public static func resolveAppScope(_ appScope: String?, appRules: [AppRule]) -> ResolvedAppScope {
+        resolveAppScopes(appScope.map { [$0] } ?? [], appRules: appRules)
     }
 
     /// Neutral schema prompt template that users can copy to any AI assistant to generate importable rule JSON.
@@ -656,7 +727,7 @@ public enum DomainRulePackCodec {
             - ports: optional array of destination port integers (empty [] matches all ports).
             - transport: "any", "tcp", or "udp".
             - outletHint: "defaultProxy", "systemDefault", "reject", or a custom alias (you will bind proxies locally on import).
-            - appScope: optional app name or bundle ID (omit for all apps).
+            - appScopes: optional array of app names or bundle IDs (omit or [] for all apps).
             - priority: "top" (insert at top for higher precedence) or "normal".
 
             My routing requirements:
@@ -690,7 +761,7 @@ public enum DomainRulePackCodec {
         - ports：可选目标端口整数数组，留空 [] 表示匹配全部端口。
         - transport："any"、"tcp" 或 "udp"。
         - outletHint："defaultProxy"（默认代理）、"systemDefault"（系统默认直连）、"reject"（拦截），或自定义别名（导入时可在界面绑定本机代理）。
-        - appScope：可选，填应用名或 Bundle ID（省略表示作用于所有应用）。
+        - appScopes：可选，应用名或 Bundle ID 数组（省略或 [] 表示作用于所有应用，支持指定多个应用）。
         - priority："top"（置顶优先匹配）或 "normal"（追加）。
 
         我的分流需求如下：
@@ -838,8 +909,31 @@ public enum DomainRulePackCodec {
             outletHint = nil
         }
 
-        let appScope: String?
-        if let scopeObj = dict["appScope"], !(scopeObj is NSNull) {
+        var appScopes: [String] = []
+        var seenScopes = Set<String>()
+        if let scopesObj = dict["appScopes"], !(scopesObj is NSNull) {
+            guard let rawScopes = scopesObj as? [Any] else {
+                throw DomainRulePackError.invalidRule(index: index, reason: "appScopes must be an array of non-empty strings.")
+            }
+            for raw in rawScopes {
+                guard let scopeStr = raw as? String else {
+                    throw DomainRulePackError.invalidRule(index: index, reason: "appScopes must contain only strings.")
+                }
+                guard !containsControlCharacters(scopeStr) else {
+                    throw DomainRulePackError.invalidRule(index: index, reason: "appScopes contains control characters.")
+                }
+                let trimmed = scopeStr.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else {
+                    throw DomainRulePackError.invalidRule(index: index, reason: "appScopes must not contain empty strings.")
+                }
+                guard trimmed.count <= maxHintLength else {
+                    throw DomainRulePackError.invalidRule(index: index, reason: "appScopes entry exceeds \(maxHintLength) characters.")
+                }
+                if seenScopes.insert(trimmed.lowercased()).inserted {
+                    appScopes.append(trimmed)
+                }
+            }
+        } else if let scopeObj = dict["appScope"], !(scopeObj is NSNull) {
             guard let scopeStr = scopeObj as? String else {
                 throw DomainRulePackError.invalidRule(index: index, reason: "appScope must be a string.")
             }
@@ -853,9 +947,7 @@ public enum DomainRulePackCodec {
             guard trimmed.count <= maxHintLength else {
                 throw DomainRulePackError.invalidRule(index: index, reason: "appScope exceeds \(maxHintLength) characters.")
             }
-            appScope = trimmed
-        } else {
-            appScope = nil
+            appScopes = [trimmed]
         }
 
         let priority: DomainRulePackEntry.Priority
@@ -892,7 +984,7 @@ public enum DomainRulePackCodec {
             ports: normalizedPorts,
             transport: transport,
             outletHint: outletHint,
-            appScope: appScope,
+            appScopes: appScopes,
             priority: priority,
             isEnabled: isEnabled
         )

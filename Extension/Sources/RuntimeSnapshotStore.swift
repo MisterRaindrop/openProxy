@@ -107,7 +107,7 @@ final class RuntimeSnapshotStore: Sendable {
             // A global domain rule must never opt an unselected app into UDP.
             // Use Core's own identity matching, including bundle/helper semantics.
             if needsUDP && config.domainRules.contains(where: {
-                $0.isEnabled && $0.appRuleID == nil && $0.transport != .tcp
+                $0.isEnabled && $0.isGlobalScope && $0.transport != .tcp
             }) {
                 var apps = config
                 apps.domainRules = []

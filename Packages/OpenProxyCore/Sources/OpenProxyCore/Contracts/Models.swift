@@ -518,8 +518,8 @@ public enum RuleTransportFilter: String, Codable, Sendable, Equatable, Hashable,
 public struct DomainRule: Codable, Sendable, Equatable, Identifiable, Hashable {
     public let id: RuleID
     public var name: String
-    /// `nil` applies to any app; non-nil restricts the rule to flows matching the referenced `AppRule.id`.
-    public var appRuleID: RuleID?
+    /// Empty means global (applies to any app); non-empty restricts the rule to flows matching any referenced `AppRule.id`.
+    public var appRuleIDs: [RuleID]
     /// Exact domains, wildcard suffixes (`*.example.com`), or IPv4/IPv6 CIDR (`192.168.0.0/16`).
     public var hostPatterns: [String]
     /// Empty means match any destination port.
@@ -527,6 +527,35 @@ public struct DomainRule: Codable, Sendable, Equatable, Identifiable, Hashable {
     public var transport: RuleTransportFilter
     public var outlet: Outlet
     public var isEnabled: Bool
+
+    /// Convenience accessor for legacy single-app callers (`nil` when global or scoped to multiple apps).
+    public var appRuleID: RuleID? {
+        get { appRuleIDs.count == 1 ? appRuleIDs[0] : nil }
+        set { appRuleIDs = newValue.map { [$0] } ?? [] }
+    }
+
+    public var isGlobalScope: Bool { appRuleIDs.isEmpty }
+
+    public init(
+        id: RuleID = UUID(),
+        name: String,
+        appRuleIDs: [RuleID],
+        hostPatterns: [String],
+        ports: [UInt16] = [],
+        transport: RuleTransportFilter = .any,
+        outlet: Outlet,
+        isEnabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        var seen = Set<RuleID>()
+        self.appRuleIDs = appRuleIDs.filter { seen.insert($0).inserted }
+        self.hostPatterns = hostPatterns
+        self.ports = ports
+        self.transport = transport
+        self.outlet = outlet
+        self.isEnabled = isEnabled
+    }
 
     public init(
         id: RuleID = UUID(),
@@ -538,14 +567,66 @@ public struct DomainRule: Codable, Sendable, Equatable, Identifiable, Hashable {
         outlet: Outlet,
         isEnabled: Bool = true
     ) {
-        self.id = id
-        self.name = name
-        self.appRuleID = appRuleID
-        self.hostPatterns = hostPatterns
-        self.ports = ports
-        self.transport = transport
-        self.outlet = outlet
-        self.isEnabled = isEnabled
+        self.init(
+            id: id,
+            name: name,
+            appRuleIDs: appRuleID.map { [$0] } ?? [],
+            hostPatterns: hostPatterns,
+            ports: ports,
+            transport: transport,
+            outlet: outlet,
+            isEnabled: isEnabled
+        )
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, appRuleID, appRuleIDs, hostPatterns, ports, transport, outlet, isEnabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let id = try c.decodeIfPresent(RuleID.self, forKey: .id) ?? UUID()
+        let name = try c.decode(String.self, forKey: .name)
+        let resolvedAppRuleIDs: [RuleID]
+        if let list = try c.decodeIfPresent([RuleID].self, forKey: .appRuleIDs) {
+            resolvedAppRuleIDs = list
+        } else if let single = try c.decodeIfPresent(RuleID.self, forKey: .appRuleID) {
+            resolvedAppRuleIDs = [single]
+        } else {
+            resolvedAppRuleIDs = []
+        }
+        let hostPatterns = try c.decodeIfPresent([String].self, forKey: .hostPatterns) ?? []
+        let ports = try c.decodeIfPresent([UInt16].self, forKey: .ports) ?? []
+        let transport = try c.decodeIfPresent(RuleTransportFilter.self, forKey: .transport) ?? .any
+        let outlet = try c.decode(Outlet.self, forKey: .outlet)
+        let isEnabled = try c.decodeIfPresent(Bool.self, forKey: .isEnabled) ?? true
+        self.init(
+            id: id,
+            name: name,
+            appRuleIDs: resolvedAppRuleIDs,
+            hostPatterns: hostPatterns,
+            ports: ports,
+            transport: transport,
+            outlet: outlet,
+            isEnabled: isEnabled
+        )
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        if !appRuleIDs.isEmpty {
+            try c.encode(appRuleIDs, forKey: .appRuleIDs)
+        }
+        if appRuleIDs.count == 1 {
+            try c.encode(appRuleIDs[0], forKey: .appRuleID)
+        }
+        try c.encode(hostPatterns, forKey: .hostPatterns)
+        try c.encode(ports, forKey: .ports)
+        try c.encode(transport, forKey: .transport)
+        try c.encode(outlet, forKey: .outlet)
+        try c.encode(isEnabled, forKey: .isEnabled)
     }
 }
 

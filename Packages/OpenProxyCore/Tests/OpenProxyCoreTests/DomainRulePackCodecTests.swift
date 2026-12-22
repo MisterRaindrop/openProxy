@@ -192,8 +192,8 @@ struct DomainRulePackCodecTests {
         #expect(decoded[2].outletHint == "reject")
 
         // App scope resolves cleanly when matching local app exists and requires binding when absent
-        #expect(DomainRulePackCodec.resolveAppScope(decoded[1].appScope, appRules: [browserApp]) == .resolved(browserApp.id))
-        #expect(DomainRulePackCodec.resolveAppScope(decoded[1].appScope, appRules: []) == .needsBinding(scope: "com.example.browser"))
+        #expect(DomainRulePackCodec.resolveAppScope(decoded[1].appScope, appRules: [browserApp]) == .resolved([browserApp.id]))
+        #expect(DomainRulePackCodec.resolveAppScope(decoded[1].appScope, appRules: []) == .needsBinding(resolved: [], unresolved: ["com.example.browser"]))
         #expect(DomainRulePackCodec.resolveAppScope(decoded[0].appScope, appRules: [browserApp]) == .global)
 
         // Anonymous alias and unknown/ambiguous names require explicit local outlet binding
@@ -303,7 +303,76 @@ struct DomainRulePackCodecTests {
         let decoded = try DomainRulePackCodec.decode(from: encoded)
         #expect(decoded[0].appScope == "unresolved-app")
         #expect(decoded[0].outletHint == "unresolved-proxy")
-        #expect(DomainRulePackCodec.resolveAppScope(decoded[0].appScope, appRules: [blankApp]) == .needsBinding(scope: "unresolved-app"))
+        #expect(DomainRulePackCodec.resolveAppScope(decoded[0].appScope, appRules: [blankApp]) == .needsBinding(resolved: [], unresolved: ["unresolved-app"]))
+    }
+
+    @Test("Supports multi-app appScopes export, decode, partial resolution, and order-independent merge matching")
+    func multiAppScopesPackAndMerge() throws {
+        let proxyA = ProxyEndpoint(name: "SOCKS5", proto: .socks5, host: "127.0.0.1", port: 1080, isDefault: true)
+        let browserApp = AppRule(
+            displayName: "Example Browser",
+            target: .bundlePrefix(bundlePath: "/Applications/ExampleBrowser.app", bundleIdentifier: "com.example.browser", signingIdentifier: "com.example.browser"),
+            outlet: .systemDefault
+        )
+        let ideApp = AppRule(
+            displayName: "Example IDE",
+            target: .bundlePrefix(bundlePath: "/Applications/ExampleIDE.app", bundleIdentifier: "com.example.ide", signingIdentifier: "com.example.ide"),
+            outlet: .systemDefault
+        )
+        let multiRule = DomainRule(
+            name: "Shared Dev Hosts",
+            appRuleIDs: [browserApp.id, ideApp.id],
+            hostPatterns: ["*.dev.example.org"],
+            outlet: .proxy(proxyA.id)
+        )
+
+        let exportedData = try DomainRulePackCodec.encode(rules: [multiRule], proxies: [proxyA], appRules: [browserApp, ideApp])
+        let decoded = try DomainRulePackCodec.decode(from: exportedData)
+        #expect(decoded.count == 1)
+        #expect(decoded[0].appScopes == ["com.example.browser", "com.example.ide"])
+        #expect(decoded[0].appScope == nil)
+
+        // Full resolution and partial resolution (must stay needsBinding, never silently drop unresolved apps)
+        #expect(DomainRulePackCodec.resolveAppScopes(decoded[0].appScopes, appRules: [browserApp, ideApp]) == .resolved([browserApp.id, ideApp.id]))
+        #expect(DomainRulePackCodec.resolveAppScopes(decoded[0].appScopes, appRules: [browserApp]) == .needsBinding(resolved: [browserApp.id], unresolved: ["com.example.ide"]))
+
+        // Reject invalid appScopes payloads
+        let badMultiScopePayloads = [
+            #"[{"name":"EmptyElem","hostPatterns":["example.com"],"appScopes":["com.example.browser","   "]}]"#,
+            #"[{"name":"NonStrElem","hostPatterns":["example.com"],"appScopes":[123]}]"#,
+            #"[{"name":"WrongType","hostPatterns":["example.com"],"appScopes":"com.example.browser"}]"#,
+        ]
+        for payload in badMultiScopePayloads {
+            #expect(throws: DomainRulePackError.self) {
+                _ = try DomainRulePackCodec.decode(from: payload)
+            }
+        }
+
+        // Empty appScopes array represents global scope
+        let emptyScopes = try DomainRulePackCodec.decode(from: #"[{"name":"Global","hostPatterns":["example.com"],"appScopes":[]}]"#)
+        #expect(emptyScopes[0].appScopes.isEmpty)
+        #expect(DomainRulePackCodec.resolveAppScopes(emptyScopes[0].appScopes, appRules: [browserApp]) == .global)
+
+        // Merge planner matches identical multi-app sets regardless of order, and rejects subset/global mismatch
+        let reorderedEntry = DomainRulePackEntry(name: "Shared Dev Hosts", hostPatterns: ["api.dev.example.org"])
+        let compatPlan = DomainRuleMergePlanner.plan(
+            existing: [multiRule],
+            incoming: [DomainRuleImportPlanItem(entry: reorderedEntry, outlet: .proxy(proxyA.id), appRuleIDs: [ideApp.id, browserApp.id])],
+            conflictMode: .mergeCompatible
+        )
+        #expect(compatPlan.mergedCount == 1)
+        #expect(compatPlan.addedCount == 0)
+        #expect(compatPlan.resultingRules[0].hostPatterns == ["*.dev.example.org", "api.dev.example.org"])
+
+        let subsetEntry = DomainRulePackEntry(name: "Shared Dev Hosts", hostPatterns: ["sub.dev.example.org"])
+        let mismatchPlan = DomainRuleMergePlanner.plan(
+            existing: [multiRule],
+            incoming: [DomainRuleImportPlanItem(entry: subsetEntry, outlet: .proxy(proxyA.id), appRuleIDs: [browserApp.id])],
+            conflictMode: .mergeCompatible
+        )
+        #expect(mismatchPlan.mergedCount == 0)
+        #expect(mismatchPlan.addedCount == 1)
+        #expect(mismatchPlan.itemOutcomes[subsetEntry.id] == .addNew)
     }
 
     @Test("AI prompt templates include schema marker in both Chinese and English")

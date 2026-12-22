@@ -48,7 +48,7 @@ For every outbound flow delivered to `TransparentProxyProvider`:
 
 2. **Ordered Domain / IP / Port Rules (`DomainRule`)**
    - Evaluated top-to-bottom. A rule matches when:
-     - `appRuleID == nil` (global rule) or matches the matched `AppRule.id`,
+     - `appRuleIDs` is empty (global rule) or contains the matched `AppRule.id` (supports binding one or multiple applications),
      - `ports` is empty or contains the destination port,
      - `transport` is `.any` or matches `.tcp` / `.udp`, and
      - `hostPatterns` matches the destination hostname, SNI, or IP/CIDR.

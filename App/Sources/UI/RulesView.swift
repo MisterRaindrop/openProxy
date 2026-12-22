@@ -537,9 +537,14 @@ private struct DomainRuleRowView: View {
                         .lineLimit(1)
 
                     StatusPill(
-                        viewModel.appRuleName(for: rule.appRuleID),
-                        tone: rule.appRuleID == nil ? .gray : .blue,
+                        viewModel.appScopeLabel(for: rule.appRuleIDs),
+                        tone: rule.isGlobalScope ? .gray : .blue,
                         compact: true
+                    )
+                    .help(
+                        rule.appRuleIDs.count > 1
+                            ? viewModel.appRuleNames(for: rule.appRuleIDs).joined(separator: L10n.t("、", ", "))
+                            : ""
                     )
 
                     StatusPill(rule.transport.shortLabel, tone: .gray, compact: true)
@@ -613,7 +618,8 @@ private struct DomainRuleEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var name: String = ""
-    @State private var appRuleID: RuleID?
+    @State private var scopeAllApps: Bool = true
+    @State private var selectedAppRuleIDs: Set<RuleID> = []
     @State private var patternsText: String = ""
     @State private var portsText: String = ""
     @State private var transport: RuleTransportFilter = .any
@@ -671,17 +677,112 @@ private struct DomainRuleEditorSheet: View {
                         }
 
                         GridRow {
-                            fieldLabel(L10n.t("作用应用", "Scope App"))
-                            Picker("", selection: $appRuleID) {
-                                Text(L10n.t("所有应用", "All Apps")).tag(RuleID?.none)
-                                if !viewModel.config.appRules.isEmpty {
-                                    Divider()
-                                    ForEach(viewModel.config.appRules) { app in
-                                        Text(app.displayName).tag(Optional(app.id))
+                            fieldLabel(L10n.t("作用应用", "Scope Apps"))
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    Picker("", selection: $scopeAllApps) {
+                                        Text(L10n.t("所有应用（全局）", "All Apps (Global)")).tag(true)
+                                        Text(L10n.t("指定应用（可多选）", "Selected Apps (Multi)")).tag(false)
+                                    }
+                                    .pickerStyle(.segmented)
+                                    .labelsHidden()
+
+                                    if !scopeAllApps && !viewModel.config.appRules.isEmpty {
+                                        StatusPill(
+                                            L10n.t("已选 \(selectedAppRuleIDs.count) 个", "\(selectedAppRuleIDs.count) selected"),
+                                            tone: selectedAppRuleIDs.isEmpty ? .amber : .blue,
+                                            compact: true
+                                        )
+                                    }
+                                }
+
+                                if !scopeAllApps {
+                                    if viewModel.config.appRules.isEmpty {
+                                        Text(L10n.t(
+                                            "尚未添加任何应用，请先在「应用」页添加应用，或切换为「所有应用」。",
+                                            "No apps configured yet. Add apps in the Apps tab or switch to All Apps."
+                                        ))
+                                        .font(.system(size: 11))
+                                        .foregroundStyle(.secondary)
+                                    } else {
+                                        VStack(alignment: .leading, spacing: 6) {
+                                            HStack(spacing: 8) {
+                                                Text(L10n.t("勾选一个或多个应用（命中任一应用即生效）", "Check one or more apps (matches any checked app)"))
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(.secondary)
+                                                Spacer()
+                                                Button(L10n.t("全选", "All")) {
+                                                    selectedAppRuleIDs = Set(viewModel.config.appRules.map(\.id))
+                                                }
+                                                .buttonStyle(.plain)
+                                                .font(.system(size: 10.5, weight: .medium))
+                                                .foregroundStyle(Color.accentColor)
+                                                Button(L10n.t("清空", "None")) {
+                                                    selectedAppRuleIDs.removeAll()
+                                                }
+                                                .buttonStyle(.plain)
+                                                .font(.system(size: 10.5))
+                                                .foregroundStyle(.secondary)
+                                            }
+
+                                            ScrollView {
+                                                LazyVGrid(
+                                                    columns: [GridItem(.adaptive(minimum: 155), spacing: 6)],
+                                                    alignment: .leading,
+                                                    spacing: 6
+                                                ) {
+                                                    ForEach(viewModel.config.appRules) { app in
+                                                        let checked = selectedAppRuleIDs.contains(app.id)
+                                                        Button {
+                                                            if checked {
+                                                                selectedAppRuleIDs.remove(app.id)
+                                                            } else {
+                                                                selectedAppRuleIDs.insert(app.id)
+                                                            }
+                                                        } label: {
+                                                            HStack(spacing: 6) {
+                                                                Image(systemName: checked ? "checkmark.square.fill" : "square")
+                                                                    .font(.system(size: 12))
+                                                                    .foregroundStyle(checked ? Color.accentColor : Color.secondary)
+                                                                AppIconView(
+                                                                    filePath: app.displayPath,
+                                                                    fallbackLabel: app.displayName,
+                                                                    size: 16
+                                                                )
+                                                                Text(app.displayName)
+                                                                    .font(.system(size: 11.5, weight: checked ? .medium : .regular))
+                                                                    .foregroundStyle(.primary)
+                                                                    .lineLimit(1)
+                                                                Spacer(minLength: 0)
+                                                            }
+                                                            .padding(.horizontal, 8)
+                                                            .padding(.vertical, 5)
+                                                            .background(checked ? Color.accentColor.opacity(0.1) : Color(nsColor: .textBackgroundColor).opacity(0.8))
+                                                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                                            .overlay(
+                                                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                                    .strokeBorder(
+                                                                        checked ? Color.accentColor.opacity(0.45) : Color(nsColor: .separatorColor).opacity(0.45),
+                                                                        lineWidth: 1
+                                                                    )
+                                                            )
+                                                        }
+                                                        .buttonStyle(.plain)
+                                                    }
+                                                }
+                                            }
+                                            .frame(maxHeight: 110)
+                                        }
+                                        .padding(8)
+                                        .background(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
+                                        )
                                     }
                                 }
                             }
-                            .labelsHidden()
                         }
 
                         GridRow {
@@ -804,7 +905,7 @@ private struct DomainRuleEditorSheet: View {
             .padding(.vertical, 12)
             .background(Color(nsColor: .windowBackgroundColor).opacity(0.6))
         }
-        .frame(width: 560, height: 485)
+        .frame(width: 580, height: scopeAllApps ? 495 : 610)
         .onAppear {
             populateFields()
         }
@@ -814,7 +915,8 @@ private struct DomainRuleEditorSheet: View {
         switch mode {
         case .add:
             name = ""
-            appRuleID = nil
+            scopeAllApps = true
+            selectedAppRuleIDs = []
             patternsText = ""
             portsText = ""
             transport = .any
@@ -822,7 +924,8 @@ private struct DomainRuleEditorSheet: View {
             isEnabled = true
         case .edit(let rule):
             name = rule.name
-            appRuleID = rule.appRuleID
+            scopeAllApps = rule.isGlobalScope
+            selectedAppRuleIDs = Set(rule.appRuleIDs)
             patternsText = rule.hostPatterns.joined(separator: "\n")
             portsText = rule.ports.map(String.init).joined(separator: ", ")
             transport = rule.transport
@@ -867,13 +970,28 @@ private struct DomainRuleEditorSheet: View {
             }
         }
 
+        let resolvedAppRuleIDs: [RuleID]
+        if scopeAllApps {
+            resolvedAppRuleIDs = []
+        } else {
+            let ordered = viewModel.config.appRules.map(\.id).filter { selectedAppRuleIDs.contains($0) }
+            guard !ordered.isEmpty else {
+                validationError = L10n.t(
+                    "请至少勾选一个作用应用，或切换为「所有应用（全局）」",
+                    "Select at least one app, or switch to All Apps (Global)."
+                )
+                return
+            }
+            resolvedAppRuleIDs = ordered
+        }
+
         let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedName = trimmedName.isEmpty ? patterns[0] : trimmedName
 
         let rule = DomainRule(
             id: editingRule?.id ?? UUID(),
             name: resolvedName,
-            appRuleID: appRuleID,
+            appRuleIDs: resolvedAppRuleIDs,
             hostPatterns: patterns,
             ports: parsedPorts,
             transport: transport,
@@ -1212,7 +1330,7 @@ private struct DomainRuleImportSheet: View {
                                         Divider()
                                         ForEach(viewModel.config.appRules) { app in
                                             Button(L10n.t("全部设为：仅 \(app.displayName)", "Set All: \(app.displayName) Only")) {
-                                                applyBatchAppScope(.resolved(app.id))
+                                                applyBatchAppScope(.resolved([app.id]))
                                             }
                                         }
                                     }
@@ -1330,22 +1448,17 @@ private struct DomainRuleImportSheet: View {
             }
         )
 
-        let scopePickerTag = Binding<String>(
-            get: {
-                switch scopeState {
-                case .global: return "__global__"
-                case .resolved(let id): return id.uuidString
-                case .needsBinding: return "__unbound__"
-                }
-            },
-            set: { newTag in
-                if newTag == "__global__" {
-                    appScopeByEntryID[entry.id] = .global
-                } else if let uuid = UUID(uuidString: newTag) {
-                    appScopeByEntryID[entry.id] = .resolved(uuid)
-                }
+        let scopeMenuLabel: String = {
+            switch scopeState {
+            case .global:
+                return L10n.t("所有应用", "All Apps")
+            case .resolved(let ids):
+                return viewModel.appScopeLabel(for: ids)
+            case .needsBinding(_, let unresolved):
+                let joined = unresolved.joined(separator: ",")
+                return L10n.t("⚠ 待绑定(\(joined))", "⚠ Bind (\(joined))")
             }
-        )
+        }()
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 7) {
@@ -1411,22 +1524,63 @@ private struct DomainRuleImportSheet: View {
                 .font(.system(size: 11))
                 .help(L10n.t("勾选后将插入规则列表最顶部，优先匹配", "Insert at the top of the rules list for highest priority"))
 
-                // Per-rule App Scope Picker (preserves scoped rules and flags unresolved scopes)
-                Picker("", selection: scopePickerTag) {
-                    if case .needsBinding(let missingScope) = scopeState {
-                        Text(L10n.t("⚠ 待绑定(\(missingScope))", "⚠ Bind (\(missingScope))")).tag("__unbound__")
-                        Divider()
+                // Per-rule multi-app scope Menu (supports selecting 1 or more apps, or All Apps)
+                Menu {
+                    Button {
+                        appScopeByEntryID[entry.id] = .global
+                    } label: {
+                        HStack {
+                            Text(L10n.t("所有应用（全局）", "All Apps (Global)"))
+                            if case .global = scopeState {
+                                Image(systemName: "checkmark")
+                            }
+                        }
                     }
-                    Text(L10n.t("所有应用", "All Apps")).tag("__global__")
+
                     if !viewModel.config.appRules.isEmpty {
                         Divider()
                         ForEach(viewModel.config.appRules) { app in
-                            Text(verbatim: app.displayName).tag(app.id.uuidString)
+                            let isChecked = scopeState.resolvedAppRuleIDs.contains(app.id)
+                            Button {
+                                toggleImportAppScope(app.id, for: entry.id)
+                            } label: {
+                                HStack {
+                                    Text(verbatim: app.displayName)
+                                    if isChecked {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
                         }
                     }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(scopeMenuLabel)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 2)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9))
+                            .foregroundStyle(.secondary)
+                    }
+                    .font(.system(size: 11.5))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3.5)
+                    .frame(width: 132)
+                    .background(Color(nsColor: .controlBackgroundColor))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(
+                                scopeState.isUnbound
+                                    ? Color(nsColor: .systemOrange).opacity(0.75)
+                                    : Color(nsColor: .separatorColor).opacity(0.6),
+                                lineWidth: 1
+                            )
+                    )
                 }
-                .labelsHidden()
-                .frame(width: 122)
+                .menuStyle(.borderlessButton)
+                .frame(width: 132)
 
                 // Per-rule Outlet Picker (flags unbound hints instead of silently falling back)
                 Picker("", selection: outletBinding) {
@@ -1642,8 +1796,8 @@ private struct DomainRuleImportSheet: View {
                     ) {
                         nextOutlets[entry.id] = outlet
                     }
-                    nextScopes[entry.id] = DomainRulePackCodec.resolveAppScope(
-                        entry.appScope,
+                    nextScopes[entry.id] = DomainRulePackCodec.resolveAppScopes(
+                        entry.appScopes,
                         appRules: viewModel.config.appRules
                     )
                     nextTop[entry.id] = (entry.priority == .top)
@@ -1675,6 +1829,18 @@ private struct DomainRuleImportSheet: View {
         }
     }
 
+    private func toggleImportAppScope(_ appID: RuleID, for entryID: UUID) {
+        let current = appScopeByEntryID[entryID] ?? .global
+        var ids = current.resolvedAppRuleIDs
+        if let idx = ids.firstIndex(of: appID) {
+            ids.remove(at: idx)
+        } else {
+            ids.append(appID)
+        }
+        let ordered = viewModel.config.appRules.map(\.id).filter { ids.contains($0) }
+        appScopeByEntryID[entryID] = ordered.isEmpty ? .global : .resolved(ordered)
+    }
+
     private func buildImportItems() -> [DomainRuleImportPlanItem] {
         selectedEntries.compactMap { entry in
             guard let outlet = outletByEntryID[entry.id] else { return nil }
@@ -1684,7 +1850,7 @@ private struct DomainRuleImportSheet: View {
             return DomainRuleImportPlanItem(
                 entry: entry,
                 outlet: outlet,
-                appRuleID: scope.resolvedAppRuleID,
+                appRuleIDs: scope.resolvedAppRuleIDs,
                 insertAtTop: isTop
             )
         }

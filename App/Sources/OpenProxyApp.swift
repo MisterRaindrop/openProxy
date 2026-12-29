@@ -23,6 +23,7 @@ public final class OpenProxyAppDelegate: NSObject, NSApplicationDelegate {
     fileprivate var tunnelController: (any TunnelControlling)?
     fileprivate var sshTunnelManager: (any SSHTunnelManaging)?
     fileprivate var singBoxTunnels: (any SingBoxTunnelManaging)?
+    fileprivate var powerAssertion: (any PowerAssertionControlling)?
     fileprivate weak var viewModel: AppViewModel?
     fileprivate var reopenMainWindow: (@MainActor () -> Void)?
     private var hasStoppedTunnel = false
@@ -87,6 +88,7 @@ public final class OpenProxyAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        powerAssertion?.releaseSynchronously()
         guard !hasStoppedTunnel, let tunnel = tunnelController else {
             sshTunnelManager?.terminateAllSynchronously()
             singBoxTunnels?.terminateAllSynchronously()
@@ -114,6 +116,7 @@ public final class OpenProxyAppDelegate: NSObject, NSApplicationDelegate {
 
     public func applicationWillTerminate(_ notification: Notification) {
         viewModel?.stopObserving()
+        powerAssertion?.releaseSynchronously()
         sshTunnelManager?.terminateAllSynchronously()
         singBoxTunnels?.terminateAllSynchronously()
         guard !hasStoppedTunnel, let tunnel = tunnelController else {
@@ -163,6 +166,7 @@ public struct OpenProxyApp: App {
     @State private var languageManager = LanguageManager.shared
     private let tunnelController: any TunnelControlling
     private let sshTunnelManager: any SSHTunnelManaging
+    private let powerAssertion: any PowerAssertionControlling
 
     public init() {
         let isPreviewFake: Bool
@@ -183,6 +187,7 @@ public struct OpenProxyApp: App {
         let singBoxTunnels: any SingBoxTunnelManaging
         let trafficObserver: any TrafficObserving
         let trafficLedgerStore: any TrafficLedgerStoring
+        let powerAssertion: any PowerAssertionControlling
 
         #if DEBUG
         if isPreviewFake {
@@ -197,6 +202,7 @@ public struct OpenProxyApp: App {
             singBoxTunnels = FakeSingBoxTunnelManager()
             trafficObserver = FakeTrafficObserver()
             trafficLedgerStore = FakeTrafficLedgerStore()
+            powerAssertion = FakePowerAssertionController()
         } else {
             let live = LiveServiceFactory.make()
             tunnel = live.tunnel
@@ -210,6 +216,7 @@ public struct OpenProxyApp: App {
             singBoxTunnels = live.singBoxTunnels
             trafficObserver = live.trafficObserver
             trafficLedgerStore = live.trafficLedger
+            powerAssertion = live.powerAssertion
         }
         #else
         _ = isPreviewFake
@@ -225,10 +232,12 @@ public struct OpenProxyApp: App {
         singBoxTunnels = live.singBoxTunnels
         trafficObserver = live.trafficObserver
         trafficLedgerStore = live.trafficLedger
+        powerAssertion = live.powerAssertion
         #endif
 
         self.tunnelController = tunnel
         self.sshTunnelManager = sshTunnels
+        self.powerAssertion = powerAssertion
         let vm = AppViewModel(
             tunnel: tunnel,
             credentials: credentials,
@@ -241,11 +250,13 @@ public struct OpenProxyApp: App {
             singBoxTunnels: singBoxTunnels,
             trafficObserver: trafficObserver,
             trafficLedgerStore: trafficLedgerStore,
+            powerAssertion: powerAssertion,
             isPreviewFakeMode: isPreviewFake
         )
         _viewModel = State(initialValue: vm)
         appDelegate.sshTunnelManager = sshTunnelManager
         appDelegate.singBoxTunnels = singBoxTunnels
+        appDelegate.powerAssertion = powerAssertion
     }
 
     public var body: some Scene {
@@ -254,7 +265,8 @@ public struct OpenProxyApp: App {
                 viewModel: viewModel,
                 appDelegate: appDelegate,
                 tunnelController: tunnelController,
-                sshTunnelManager: sshTunnelManager
+                sshTunnelManager: sshTunnelManager,
+                powerAssertion: powerAssertion
             )
             .environment(\.locale, languageManager.locale)
         }
@@ -267,6 +279,7 @@ public struct OpenProxyApp: App {
                 .task {
                     appDelegate.tunnelController = tunnelController
                     appDelegate.sshTunnelManager = sshTunnelManager
+                    appDelegate.powerAssertion = powerAssertion
                     appDelegate.viewModel = viewModel
                     await viewModel.start()
                 }
@@ -312,6 +325,7 @@ private struct MainWindowHost: View {
     let appDelegate: OpenProxyAppDelegate
     let tunnelController: any TunnelControlling
     let sshTunnelManager: any SSHTunnelManaging
+    let powerAssertion: any PowerAssertionControlling
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
@@ -319,6 +333,7 @@ private struct MainWindowHost: View {
             .onAppear {
                 appDelegate.tunnelController = tunnelController
                 appDelegate.sshTunnelManager = sshTunnelManager
+                appDelegate.powerAssertion = powerAssertion
                 appDelegate.viewModel = viewModel
                 appDelegate.reopenMainWindow = { [openWindow] in
                     openWindow(id: "main")
@@ -329,6 +344,7 @@ private struct MainWindowHost: View {
             }
             .task {
                 appDelegate.tunnelController = tunnelController
+                appDelegate.powerAssertion = powerAssertion
                 appDelegate.viewModel = viewModel
                 await viewModel.start()
             }

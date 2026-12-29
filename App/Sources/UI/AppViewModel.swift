@@ -173,6 +173,7 @@ public final class AppViewModel {
     private let singBoxTunnels: any SingBoxTunnelManaging
     private let trafficObserver: (any TrafficObserving)?
     private let trafficLedgerStore: any TrafficLedgerStoring
+    private let powerAssertion: any PowerAssertionControlling
 
     // MARK: - Navigation & Global State
 
@@ -195,6 +196,9 @@ public final class AppViewModel {
     public var isSyncingConfig: Bool = false
     public var isLaunchAtLoginEnabled: Bool = false
     public var keepInMenuBarOnClose: Bool = MenuBarPreferences.keepInMenuBarOnClose
+    public var keepSystemAwake: Bool = KeepAwakePreferences.keepSystemAwake
+    public var keepAwakePauseOnLowBattery: Bool = KeepAwakePreferences.pauseOnLowBattery
+    public var powerAssertionStatus: PowerAssertionStatus = PowerAssertionStatus()
 
     // MARK: - Apps State
 
@@ -293,6 +297,13 @@ public final class AppViewModel {
     private var stateObservationTask: Task<Void, Never>?
     private var sshStateObservationTask: Task<Void, Never>?
     private var singBoxStateObservationTask: Task<Void, Never>?
+    private var powerAssertionObservationTask: Task<Void, Never>?
+    private var powerAssertionSyncTask: Task<Void, Never>?
+    private var powerAssertionDesiredRevision: UInt64 = 0
+    private var powerAssertionAppliedRevision: UInt64 = 0
+    private var powerAssertionLastSequence: UInt64 = 0
+    private var powerAssertionPendingToast = false
+    private var isShowingKeepAwakeToast = false
     private var connectionPollingTask: Task<Void, Never>?
     private var trafficPollingTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
@@ -309,6 +320,7 @@ public final class AppViewModel {
         singBoxTunnels: any SingBoxTunnelManaging = FakeSingBoxTunnelManager(),
         trafficObserver: (any TrafficObserving)? = nil,
         trafficLedgerStore: any TrafficLedgerStoring = FakeTrafficLedgerStore(),
+        powerAssertion: any PowerAssertionControlling = FakePowerAssertionController(),
         isPreviewFakeMode: Bool = false
     ) {
         self.tunnel = tunnel
@@ -322,6 +334,7 @@ public final class AppViewModel {
         self.singBoxTunnels = singBoxTunnels
         self.trafficObserver = trafficObserver
         self.trafficLedgerStore = trafficLedgerStore
+        self.powerAssertion = powerAssertion
         let defaults = UserDefaults.standard
         self.trafficDisplayMode = defaults.string(forKey: TrafficPreferenceKey.displayMode)
             .flatMap(TrafficDisplayMode.init(rawValue:)) ?? .both
@@ -532,6 +545,18 @@ public final class AppViewModel {
             }
         }
 
+        powerAssertionObservationTask?.cancel()
+        powerAssertionObservationTask = Task { [weak self] in
+            guard let stream = await self?.powerAssertion.statusStream() else { return }
+            for await status in stream {
+                guard let self, !Task.isCancelled else { break }
+                self.acceptPowerAssertionStatus(status)
+            }
+        }
+
+        schedulePowerAssertionSync(showResultToast: false)
+        await powerAssertionSyncTask?.value
+
         var readyToReconcile = true
         if tunnelState.isRunning {
             await refreshHealthQuietly()
@@ -564,6 +589,12 @@ public final class AppViewModel {
         sshStateObservationTask = nil
         singBoxStateObservationTask?.cancel()
         singBoxStateObservationTask = nil
+        powerAssertionObservationTask?.cancel()
+        powerAssertionObservationTask = nil
+        powerAssertionSyncTask?.cancel()
+        powerAssertionSyncTask = nil
+        powerAssertionPendingToast = false
+        isShowingKeepAwakeToast = false
         connectionPollingTask?.cancel()
         connectionPollingTask = nil
         trafficPollingTask?.cancel()
@@ -2560,6 +2591,132 @@ public final class AppViewModel {
         )
     }
 
+    public func setKeepSystemAwake(_ enabled: Bool) {
+        keepSystemAwake = enabled
+        KeepAwakePreferences.keepSystemAwake = enabled
+        schedulePowerAssertionSync(showResultToast: true)
+    }
+
+    public func setKeepAwakePauseOnLowBattery(_ enabled: Bool) {
+        keepAwakePauseOnLowBattery = enabled
+        KeepAwakePreferences.pauseOnLowBattery = enabled
+        schedulePowerAssertionSync(showResultToast: false)
+    }
+
+    private func schedulePowerAssertionSync(showResultToast: Bool) {
+        powerAssertionDesiredRevision &+= 1
+        if showResultToast {
+            powerAssertionPendingToast = true
+        }
+        guard powerAssertionSyncTask == nil else { return }
+        powerAssertionSyncTask = Task { [weak self] in
+            guard let self else { return }
+            await self.drainPowerAssertionSyncQueue()
+        }
+    }
+
+    private func drainPowerAssertionSyncQueue() async {
+        defer { powerAssertionSyncTask = nil }
+        while !Task.isCancelled, powerAssertionAppliedRevision != powerAssertionDesiredRevision {
+            let revision = powerAssertionDesiredRevision
+            let desiredEnabled = keepSystemAwake
+            let desiredPauseOnLowBattery = keepAwakePauseOnLowBattery
+            let shouldToast = powerAssertionPendingToast
+            powerAssertionPendingToast = false
+
+            await powerAssertion.setPauseOnLowBattery(desiredPauseOnLowBattery)
+            if Task.isCancelled { return }
+            await powerAssertion.setEnabled(desiredEnabled)
+            if Task.isCancelled { return }
+
+            let latestStatus = await powerAssertion.currentStatus()
+            if Task.isCancelled { return }
+            powerAssertionAppliedRevision = revision
+
+            guard powerAssertionDesiredRevision == revision else { continue }
+            guard acceptPowerAssertionStatus(latestStatus) else { continue }
+
+            if let failure = latestStatus.failure {
+                presentKeepAwakeFailureToast(failure)
+            } else if shouldToast {
+                presentKeepAwakeSuccessToast(for: latestStatus, requestedEnabled: desiredEnabled)
+            }
+        }
+    }
+
+    @discardableResult
+    private func acceptPowerAssertionStatus(_ status: PowerAssertionStatus) -> Bool {
+        if status.sequence < powerAssertionLastSequence {
+            return false
+        }
+        let previous = powerAssertionStatus
+        powerAssertionLastSequence = status.sequence
+        powerAssertionStatus = status
+
+        if let failure = status.failure {
+            if failure != previous.failure || !isShowingKeepAwakeToast {
+                presentKeepAwakeFailureToast(failure)
+            }
+        } else if isShowingKeepAwakeToast, !status.hasSameState(as: previous) {
+            clearKeepAwakeToast()
+        }
+        return true
+    }
+
+    private func presentKeepAwakeFailureToast(_ failure: PowerAssertionFailure) {
+        switch failure {
+        case .acquireFailed(let code):
+            showKeepAwakeToast(L10n.t(
+                "无法开启防止系统休眠（系统错误码 \(code)）",
+                "Failed to enable Keep Mac Awake (system code \(code))"
+            ))
+        case .releaseFailed(let code):
+            showKeepAwakeToast(L10n.t(
+                "释放系统防休眠断言失败（系统错误码 \(code)），将自动重试",
+                "Failed to release sleep assertion (system code \(code)); will retry automatically"
+            ))
+        }
+    }
+
+    private func presentKeepAwakeSuccessToast(for status: PowerAssertionStatus, requestedEnabled: Bool) {
+        if requestedEnabled {
+            if status.pausedForLowBattery {
+                showKeepAwakeToast(L10n.t(
+                    "已开启防止系统休眠（当前电量 ≤ 20%，自动暂停中）",
+                    "Keep Mac Awake enabled (paused on battery ≤ 20%)"
+                ))
+            } else if status.isHoldingAssertion {
+                showKeepAwakeToast(L10n.t(
+                    "已开启防止系统休眠（屏幕仍可自动熄灭）",
+                    "Keep Mac Awake enabled (display can still sleep)"
+                ))
+            }
+        } else {
+            showKeepAwakeToast(L10n.t("已关闭防止系统休眠", "Keep Mac Awake disabled"))
+        }
+    }
+
+    private func showKeepAwakeToast(_ message: String) {
+        showToast(message)
+        isShowingKeepAwakeToast = true
+    }
+
+    private func clearKeepAwakeToast() {
+        isShowingKeepAwakeToast = false
+        toastDismissTask?.cancel()
+        toastDismissTask = nil
+        toastMessage = nil
+    }
+
+    public func copyClamshellCommand(enable: Bool) {
+        copyToPasteboard(enable ? "sudo pmset -a disablesleep 1" : "sudo pmset -a disablesleep 0")
+        showToast(
+            enable
+                ? L10n.t("已复制开启合盖不休眠命令", "Copied enable lid-closed command")
+                : L10n.t("已复制恢复默认休眠命令", "Copied restore sleep command")
+        )
+    }
+
     public func setLaunchAtLogin(_ enabled: Bool) {
         do {
             try launchAtLogin.setEnabled(enabled)
@@ -2814,12 +2971,14 @@ public final class AppViewModel {
     // MARK: - Helpers
 
     public func showToast(_ message: String) {
+        isShowingKeepAwakeToast = false
         toastMessage = message
         toastDismissTask?.cancel()
         toastDismissTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_800_000_000)
             guard !Task.isCancelled else { return }
             self?.toastMessage = nil
+            self?.isShowingKeepAwakeToast = false
         }
     }
 

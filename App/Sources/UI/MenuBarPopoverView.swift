@@ -14,7 +14,10 @@ public struct MenuBarPopoverView: View {
         VStack(alignment: .leading, spacing: 10) {
             headerSection
 
-            profileQuickBar
+            VStack(spacing: 6) {
+                profileQuickBar
+                keepAwakeQuickBar
+            }
 
             if viewModel.tunnelState.isCriticalAlert {
                 criticalAlertBanner
@@ -155,6 +158,130 @@ public struct MenuBarPopoverView: View {
         .padding(.vertical, 6)
         .background(Color.primary.opacity(0.03))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+    }
+
+    // MARK: - Keep Awake Quick Bar
+
+    private var keepAwakeFailure: PowerAssertionFailure? {
+        viewModel.powerAssertionStatus.failure
+    }
+
+    private var isKeepAwakePausedForLowBattery: Bool {
+        keepAwakeFailure == nil
+            && viewModel.keepSystemAwake
+            && viewModel.powerAssertionStatus.pausedForLowBattery
+    }
+
+    private var isKeepAwakeHoldingAssertion: Bool {
+        keepAwakeFailure == nil
+            && viewModel.keepSystemAwake
+            && !viewModel.powerAssertionStatus.pausedForLowBattery
+            && viewModel.powerAssertionStatus.isHoldingAssertion
+    }
+
+    private var keepAwakeIconName: String {
+        if keepAwakeFailure != nil {
+            return "exclamationmark.triangle.fill"
+        }
+        if isKeepAwakePausedForLowBattery {
+            return "battery.25"
+        }
+        if isKeepAwakeHoldingAssertion {
+            return "bolt.shield.fill"
+        }
+        if viewModel.keepSystemAwake {
+            return "bolt.shield"
+        }
+        return "moon.zzz"
+    }
+
+    private var keepAwakeIconColor: Color {
+        if keepAwakeFailure != nil {
+            return StatusTone.red.foregroundColor
+        }
+        if isKeepAwakePausedForLowBattery {
+            return StatusTone.amber.foregroundColor
+        }
+        if isKeepAwakeHoldingAssertion {
+            return StatusTone.green.foregroundColor
+        }
+        return Color.secondary
+    }
+
+    private var keepAwakeStateText: String {
+        if let failure = keepAwakeFailure {
+            switch failure {
+            case .acquireFailed:
+                return L10n.t("开启失败", "Failed")
+            case .releaseFailed:
+                return L10n.t("释放失败", "Release Failed")
+            }
+        }
+        if isKeepAwakePausedForLowBattery {
+            return L10n.t("低电量暂停", "Paused (Low Battery)")
+        }
+        if isKeepAwakeHoldingAssertion {
+            return L10n.t("已开启", "Active")
+        }
+        if viewModel.keepSystemAwake {
+            return L10n.t("开启中…", "Applying…")
+        }
+        return L10n.t("已关闭", "Off")
+    }
+
+    private var keepAwakeQuickBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: keepAwakeIconName)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(keepAwakeIconColor)
+                    .frame(width: 14, alignment: .center)
+                Text(L10n.t("防休眠", "Keep Awake"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            if keepAwakeFailure != nil {
+                StatusPill(keepAwakeStateText, tone: .red, compact: true)
+            } else if isKeepAwakePausedForLowBattery {
+                StatusPill(keepAwakeStateText, tone: .amber, compact: true)
+            } else if isKeepAwakeHoldingAssertion {
+                StatusPill(keepAwakeStateText, tone: .green, compact: true)
+            } else {
+                Text(keepAwakeStateText)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+
+            Toggle(
+                L10n.t("防止系统休眠", "Keep Mac Awake"),
+                isOn: Binding(
+                    get: { viewModel.keepSystemAwake },
+                    set: { viewModel.setKeepSystemAwake($0) }
+                )
+            )
+            .toggleStyle(.switch)
+            .controlSize(.mini)
+            .labelsHidden()
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            keepAwakeFailure != nil
+                ? StatusTone.red.backgroundColor.opacity(0.6)
+                : isKeepAwakePausedForLowBattery
+                    ? StatusTone.amber.backgroundColor.opacity(0.6)
+                    : Color.primary.opacity(0.03)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .help(L10n.t(
+            "防止 macOS 空闲休眠（允许显示器熄灭），可在设置中配置低电量自动暂停与合盖指引",
+            "Prevents macOS idle sleep (display can still sleep). Configure low-battery pause and lid-closed guide in Settings."
+        ))
     }
 
     // MARK: - Awaiting Proxy Assignment Hint

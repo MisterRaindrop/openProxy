@@ -12,6 +12,7 @@ public struct LiveBackendServices: Sendable {
     public let singBoxTunnels: any SingBoxTunnelManaging
     public let trafficObserver: any TrafficObserving
     public let trafficLedger: any TrafficLedgerStoring
+    public let powerAssertion: any PowerAssertionControlling
 
     public init(
         tunnel: any TunnelControlling, credentials: any CredentialStoring,
@@ -31,7 +32,8 @@ public struct LiveBackendServices: Sendable {
         sshTunnels: any SSHTunnelManaging = SSHTunnelManager(),
         singBoxTunnels: any SingBoxTunnelManaging = SingBoxTunnelManager(),
         trafficObserver: (any TrafficObserving)? = nil,
-        trafficLedger: any TrafficLedgerStoring = TrafficLedgerStore()
+        trafficLedger: any TrafficLedgerStoring = TrafficLedgerStore(),
+        powerAssertion: any PowerAssertionControlling = PowerAssertionManager()
     ) {
         self.tunnel = tunnel
         self.credentials = credentials
@@ -43,6 +45,7 @@ public struct LiveBackendServices: Sendable {
         self.singBoxTunnels = singBoxTunnels
         self.trafficObserver = trafficObserver ?? LiveTrafficObserver(tunnel: tunnel as? any TrafficObserving)
         self.trafficLedger = trafficLedger
+        self.powerAssertion = powerAssertion
     }
 }
 
@@ -53,6 +56,7 @@ public enum LiveServiceFactory {
         let tunnel = TunnelController(credentials: credentials, configStore: config)
         let sshTunnels = SSHTunnelManager()
         let singBoxTunnels = SingBoxTunnelManager(credentials: credentials)
+        let powerAssertion = PowerAssertionManager()
         return LiveBackendServices(
             tunnel: tunnel, credentials: credentials, config: config,
             connections: LiveConnectionObserver(tunnel: tunnel),
@@ -61,7 +65,8 @@ public enum LiveServiceFactory {
             sshTunnels: sshTunnels,
             singBoxTunnels: singBoxTunnels,
             trafficObserver: LiveTrafficObserver(tunnel: tunnel),
-            trafficLedger: TrafficLedgerStore()
+            trafficLedger: TrafficLedgerStore(),
+            powerAssertion: powerAssertion
         )
     }
 }

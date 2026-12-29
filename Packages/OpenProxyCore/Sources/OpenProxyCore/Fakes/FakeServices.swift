@@ -619,3 +619,215 @@ public actor FakeSingBoxTunnelManager: SingBoxTunnelManaging {
         "/opt/homebrew/bin/sing-box"
     }
 }
+
+public actor FakePowerAssertionController: PowerAssertionControlling {
+    private struct Storage {
+        var isEnabled: Bool
+        var pauseOnLowBattery: Bool
+        var isOnBattery: Bool
+        var batteryPercentage: Int?
+        var isHoldingAssertion = false
+        var simulatedAcquireFailureCode: Int32?
+        var simulatedReleaseFailureCode: Int32?
+        var isTerminated = false
+        var synchronousReleaseCount = 0
+        var nextSequence: UInt64 = 1
+        var lastStatus = PowerAssertionStatus()
+        var continuations: [UUID: AsyncStream<PowerAssertionStatus>.Continuation] = [:]
+
+        mutating func applyRelease() -> PowerAssertionFailure? {
+            guard isHoldingAssertion else { return nil }
+            if let code = simulatedReleaseFailureCode {
+                return .releaseFailed(code: code)
+            }
+            isHoldingAssertion = false
+            return nil
+        }
+
+        mutating func publishIfChanged(
+            isEnabled: Bool,
+            isHoldingAssertion: Bool,
+            pausedForLowBattery: Bool,
+            failure: PowerAssertionFailure?,
+            broadcast: Bool = true
+        ) {
+            let candidate = PowerAssertionStatus(
+                isEnabled: isEnabled,
+                isHoldingAssertion: isHoldingAssertion,
+                pausedForLowBattery: pausedForLowBattery,
+                failure: failure,
+                sequence: lastStatus.sequence
+            )
+            guard !candidate.hasSameState(as: lastStatus) else { return }
+            let seq = nextSequence
+            nextSequence &+= 1
+            let next = PowerAssertionStatus(
+                isEnabled: isEnabled,
+                isHoldingAssertion: isHoldingAssertion,
+                pausedForLowBattery: pausedForLowBattery,
+                failure: failure,
+                sequence: seq
+            )
+            lastStatus = next
+            if broadcast {
+                for continuation in continuations.values {
+                    continuation.yield(next)
+                }
+            }
+        }
+
+        mutating func recomputeAndBroadcast() {
+            guard !isTerminated else { return }
+            let desired = PowerAssertionPolicy.evaluate(
+                isEnabled: isEnabled,
+                pauseOnLowBattery: pauseOnLowBattery,
+                isOnBattery: isOnBattery,
+                batteryPercentage: batteryPercentage
+            )
+            var failure: PowerAssertionFailure?
+            if !desired.isHoldingAssertion {
+                failure = applyRelease()
+            } else if !isHoldingAssertion {
+                if let code = simulatedAcquireFailureCode {
+                    failure = .acquireFailed(code: code)
+                } else {
+                    isHoldingAssertion = true
+                }
+            }
+
+            publishIfChanged(
+                isEnabled: desired.isEnabled,
+                isHoldingAssertion: isHoldingAssertion,
+                pausedForLowBattery: desired.pausedForLowBattery,
+                failure: failure
+            )
+        }
+    }
+
+    private nonisolated let storage: Mutex<Storage>
+
+    public init(
+        isEnabled: Bool = false,
+        pauseOnLowBattery: Bool = true,
+        isOnBattery: Bool = false,
+        batteryPercentage: Int? = nil
+    ) {
+        var initial = Storage(
+            isEnabled: isEnabled,
+            pauseOnLowBattery: pauseOnLowBattery,
+            isOnBattery: isOnBattery,
+            batteryPercentage: batteryPercentage
+        )
+        initial.recomputeAndBroadcast()
+        self.storage = Mutex(initial)
+    }
+
+    public nonisolated var synchronousReleaseCount: Int {
+        storage.withLock { $0.synchronousReleaseCount }
+    }
+
+    public nonisolated var activeListenerCount: Int {
+        storage.withLock { $0.continuations.count }
+    }
+
+    public func currentStatus() async -> PowerAssertionStatus {
+        storage.withLock { $0.lastStatus }
+    }
+
+    public func statusStream() async -> AsyncStream<PowerAssertionStatus> {
+        let (stream, continuation) = AsyncStream<PowerAssertionStatus>.makeStream()
+        let id = UUID()
+        continuation.onTermination = { [weak self] _ in
+            self?.storage.withLock { $0.continuations[id] = nil }
+        }
+        let terminated = storage.withLock { state -> Bool in
+            continuation.yield(state.lastStatus)
+            if !state.isTerminated {
+                state.continuations[id] = continuation
+            }
+            return state.isTerminated
+        }
+        if terminated {
+            continuation.finish()
+        }
+        return stream
+    }
+
+    public func setEnabled(_ enabled: Bool) async {
+        storage.withLock { state in
+            guard !state.isTerminated else { return }
+            state.isEnabled = enabled
+            state.recomputeAndBroadcast()
+        }
+    }
+
+    public func setPauseOnLowBattery(_ enabled: Bool) async {
+        storage.withLock { state in
+            guard !state.isTerminated else { return }
+            state.pauseOnLowBattery = enabled
+            state.recomputeAndBroadcast()
+        }
+    }
+
+    public func simulatePowerSource(isOnBattery: Bool, batteryPercentage: Int?) async {
+        storage.withLock { state in
+            guard !state.isTerminated else { return }
+            state.isOnBattery = isOnBattery
+            state.batteryPercentage = batteryPercentage
+            state.recomputeAndBroadcast()
+        }
+    }
+
+    public func setSimulatedAcquireFailureCode(_ code: Int32?) async {
+        storage.withLock { state in
+            state.simulatedAcquireFailureCode = code
+        }
+    }
+
+    public func setSimulatedReleaseFailureCode(_ code: Int32?) async {
+        storage.withLock { state in
+            state.simulatedReleaseFailureCode = code
+        }
+    }
+
+    public nonisolated func releaseSynchronously() {
+        let continuations = storage.withLock { state -> [AsyncStream<PowerAssertionStatus>.Continuation]? in
+            state.synchronousReleaseCount += 1
+            if state.isTerminated {
+                let failure = state.applyRelease()
+                state.publishIfChanged(
+                    isEnabled: false,
+                    isHoldingAssertion: state.isHoldingAssertion,
+                    pausedForLowBattery: false,
+                    failure: failure,
+                    broadcast: false
+                )
+                return nil
+            }
+            state.isTerminated = true
+            state.isEnabled = false
+            let failure = state.applyRelease()
+            let activeContinuations = Array(state.continuations.values)
+            let previous = state.lastStatus
+            state.publishIfChanged(
+                isEnabled: false,
+                isHoldingAssertion: state.isHoldingAssertion,
+                pausedForLowBattery: false,
+                failure: failure,
+                broadcast: false
+            )
+            state.continuations.removeAll()
+            if state.lastStatus != previous {
+                for continuation in activeContinuations {
+                    continuation.yield(state.lastStatus)
+                }
+            }
+            return activeContinuations
+        }
+        guard let continuations else { return }
+        // finish() invokes onTermination, which takes the same mutex.
+        for continuation in continuations {
+            continuation.finish()
+        }
+    }
+}

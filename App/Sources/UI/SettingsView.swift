@@ -7,6 +7,7 @@ public struct SettingsView: View {
     @Bindable public var viewModel: AppViewModel
     @State private var isConfirmingUninstall = false
     @State private var isConfirmingClearLedger = false
+    @State private var showClamshellGuide = false
 
     public init(viewModel: AppViewModel) {
         self.viewModel = viewModel
@@ -331,7 +332,10 @@ public struct SettingsView: View {
     private var generalAndBackupCard: some View {
         SectionCard(
             title: L10n.t("通用设置", "General"),
-            subtitle: L10n.t("应用语言、登录自启与脱敏 JSON 配置迁移", "App language, launch at login, and sanitized JSON config migration")
+            subtitle: L10n.t(
+                "应用语言、登录自启、防休眠与脱敏 JSON 配置迁移",
+                "App language, launch at login, keep awake, and sanitized JSON config migration"
+            )
         ) {
             VStack(spacing: 0) {
                 HStack(spacing: 14) {
@@ -410,6 +414,10 @@ public struct SettingsView: View {
 
                 Divider().padding(.leading, 14)
 
+                keepSystemAwakeSection
+
+                Divider().padding(.leading, 14)
+
                 HStack(spacing: 14) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(L10n.t("配置导入 / 导出（JSON）", "Import / Export Configuration (JSON)"))
@@ -456,6 +464,252 @@ public struct SettingsView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 12)
             }
+        }
+    }
+
+    private var keepSystemAwakeSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 14) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(L10n.t("防止系统休眠（保持常驻）", "Keep Mac Awake (Prevent Idle Sleep)"))
+                            .font(.system(size: 12.5, weight: .medium))
+
+                        if let failure = viewModel.powerAssertionStatus.failure {
+                            switch failure {
+                            case .acquireFailed:
+                                StatusPill(
+                                    L10n.t("开启失败", "Failed"),
+                                    tone: .red,
+                                    compact: true
+                                )
+                            case .releaseFailed:
+                                StatusPill(
+                                    L10n.t("释放失败", "Release Failed"),
+                                    tone: .red,
+                                    compact: true
+                                )
+                            }
+                        } else if viewModel.keepSystemAwake {
+                            if viewModel.powerAssertionStatus.pausedForLowBattery {
+                                StatusPill(
+                                    L10n.t("低电量已暂停", "Paused (Low Battery)"),
+                                    tone: .amber,
+                                    compact: true
+                                )
+                            } else if viewModel.powerAssertionStatus.isHoldingAssertion {
+                                StatusPill(
+                                    L10n.t("已开启", "Active"),
+                                    tone: .green,
+                                    compact: true
+                                )
+                            } else {
+                                StatusPill(
+                                    L10n.t("应用设置中…", "Applying…"),
+                                    tone: .gray,
+                                    compact: true
+                                )
+                            }
+                        }
+                    }
+
+                    Text(L10n.t(
+                        "阻止系统空闲休眠以维持代理与后台连接常驻，同时允许显示器自动熄灭省电；退出 OpenProxy 时自动释放。",
+                        "Prevents idle system sleep to keep proxy routing and background sessions active while still allowing the display to turn off; automatically released on quit."
+                    ))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                    if let failure = viewModel.powerAssertionStatus.failure {
+                        Text(keepAwakeFailureDescription(failure))
+                            .font(.system(size: 11))
+                            .foregroundStyle(StatusTone.red.foregroundColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+
+                Spacer(minLength: 12)
+
+                Toggle(
+                    L10n.t("防止系统休眠（保持常驻）", "Keep Mac Awake (Prevent Idle Sleep)"),
+                    isOn: Binding(
+                        get: { viewModel.keepSystemAwake },
+                        set: { viewModel.setKeepSystemAwake($0) }
+                    )
+                )
+                .toggleStyle(.switch)
+                .controlSize(.small)
+                .labelsHidden()
+            }
+
+            if viewModel.keepSystemAwake {
+                HStack(alignment: .center, spacing: 14) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(L10n.t("使用电池且电量 ≤ 20% 时自动暂停", "Auto-pause on battery at ≤ 20%"))
+                            .font(.system(size: 12, weight: .medium))
+                        Text(L10n.t(
+                            "避免笔记本未插电时电量耗尽，重新接通电源后自动恢复防休眠",
+                            "Protects battery when unplugged and automatically resumes when AC power is reconnected"
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Toggle(
+                        L10n.t("使用电池且电量 ≤ 20% 时自动暂停", "Auto-pause on battery at ≤ 20%"),
+                        isOn: Binding(
+                            get: { viewModel.keepAwakePauseOnLowBattery },
+                            set: { viewModel.setKeepAwakePauseOnLowBattery($0) }
+                        )
+                    )
+                    .toggleStyle(.switch)
+                    .controlSize(.small)
+                    .labelsHidden()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(Color.primary.opacity(0.03))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
+                )
+            }
+
+            HStack(alignment: .center, spacing: 6) {
+                Image(systemName: "info.circle")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+
+                Text(L10n.t(
+                    "提示：此开关仅防止闲置休眠；不接外接显示器时合盖仍会休眠。",
+                    "Note: Prevents idle sleep only; closing the lid without an external display will still sleep."
+                ))
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 8)
+
+                Button {
+                    withAnimation(.easeOut(duration: 0.16)) {
+                        showClamshellGuide.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(L10n.t("合盖不休眠指引", "Lid-Closed Guide"))
+                        Image(systemName: showClamshellGuide ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+            }
+
+            if showClamshellGuide {
+                VStack(alignment: .leading, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(L10n.t("方案一（推荐）：官方合盖模式（Clamshell Mode）", "Option 1 (Recommended): Official Clamshell Mode"))
+                            .font(.system(size: 11.5, weight: .semibold))
+                        Text(L10n.t(
+                            "连接电源、外接显示器以及外接键盘/鼠标后合盖，macOS 将进入官方合盖模式持续运行，安全且无需修改系统电源参数；若无外接显示器，也可选用 HDMI / USB-C 显卡欺骗器作为替代方案。",
+                            "Connect AC power, an external display, and an external keyboard/mouse to use Apple's official Clamshell Mode without altering system power settings. For headless setups without a monitor, an HDMI / USB-C dummy plug can be used as an optional workaround."
+                        ))
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(L10n.t("方案二（进阶）：终端 pmset 命令（不接外接显示器）", "Option 2 (Advanced): Terminal pmset Command (No External Display)"))
+                            .font(.system(size: 11.5, weight: .semibold))
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 6) {
+                                Text(L10n.t("开启合盖不休眠：", "Enable lid-closed awake:"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                Text(verbatim: "sudo pmset -a disablesleep 1")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .textSelection(.enabled)
+                            }
+                            HStack(spacing: 6) {
+                                Text(L10n.t("恢复默认休眠：", "Restore normal sleep:"))
+                                    .font(.system(size: 11))
+                                    .foregroundStyle(.secondary)
+                                Text(verbatim: "sudo pmset -a disablesleep 0")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .textSelection(.enabled)
+                            }
+                        }
+
+                        HStack(alignment: .top, spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(StatusTone.amber.foregroundColor)
+                                .padding(.top, 1)
+                            Text(L10n.t(
+                                "安全提示：启用 disablesleep 1 后合盖不会休眠，切勿在未恢复前将 MacBook 放入背包或密闭空间，以免过热或耗尽电量。",
+                                "Safety Warning: While disablesleep 1 is active, closing the lid will not sleep your MacBook. Never place it in a bag or enclosed space before restoring disablesleep 0, to avoid overheating or battery drain."
+                            ))
+                            .font(.system(size: 11))
+                            .foregroundStyle(StatusTone.amber.foregroundColor)
+                            .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        HStack(spacing: 8) {
+                            Button {
+                                viewModel.copyClamshellCommand(enable: true)
+                            } label: {
+                                Label(L10n.t("复制开启命令", "Copy Enable"), systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Button {
+                                viewModel.copyClamshellCommand(enable: false)
+                            } label: {
+                                Label(L10n.t("复制恢复命令", "Copy Restore"), systemImage: "doc.on.doc")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                        .padding(.top, 2)
+                    }
+                }
+                .padding(11)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(nsColor: .windowBackgroundColor).opacity(0.55))
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.55), lineWidth: 1)
+                )
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+    }
+
+    private func keepAwakeFailureDescription(_ failure: PowerAssertionFailure) -> String {
+        switch failure {
+        case .acquireFailed(let code):
+            return L10n.t(
+                "系统防休眠断言创建失败（错误码 \(code)），请重试开关。",
+                "Failed to acquire the macOS sleep assertion (code \(code)). Try toggling again."
+            )
+        case .releaseFailed(let code):
+            return L10n.t(
+                "系统防休眠断言释放失败（错误码 \(code)），OpenProxy 仍在持有断言并将在下次状态变更或退出时重试释放。",
+                "Failed to release the macOS sleep assertion (code \(code)). OpenProxy is still holding it and will retry on the next change or quit."
+            )
         }
     }
 

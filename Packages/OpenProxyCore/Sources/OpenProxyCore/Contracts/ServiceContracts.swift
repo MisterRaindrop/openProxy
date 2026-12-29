@@ -194,3 +194,65 @@ public protocol SingBoxTunnelManaging: Sendable {
     func terminateAllSynchronously()
     func resolvedBinaryPath() async -> String?
 }
+
+public enum PowerAssertionFailure: Sendable, Equatable {
+    case acquireFailed(code: Int32)
+    case releaseFailed(code: Int32)
+}
+
+public struct PowerAssertionStatus: Sendable, Equatable {
+    public let isEnabled: Bool
+    public let isHoldingAssertion: Bool
+    public let pausedForLowBattery: Bool
+    public let failure: PowerAssertionFailure?
+    public let sequence: UInt64
+
+    public init(
+        isEnabled: Bool = false,
+        isHoldingAssertion: Bool = false,
+        pausedForLowBattery: Bool = false,
+        failure: PowerAssertionFailure? = nil,
+        sequence: UInt64 = 0
+    ) {
+        self.isEnabled = isEnabled
+        self.isHoldingAssertion = isHoldingAssertion
+        self.pausedForLowBattery = pausedForLowBattery
+        self.failure = failure
+        self.sequence = sequence
+    }
+
+    public func hasSameState(as other: PowerAssertionStatus) -> Bool {
+        isEnabled == other.isEnabled
+            && isHoldingAssertion == other.isHoldingAssertion
+            && pausedForLowBattery == other.pausedForLowBattery
+            && failure == other.failure
+    }
+}
+
+public enum PowerAssertionPolicy: Sendable {
+    public static let defaultLowBatteryThreshold: Int = 20
+
+    public static func evaluate(
+        isEnabled: Bool,
+        pauseOnLowBattery: Bool,
+        isOnBattery: Bool,
+        batteryPercentage: Int?,
+        lowBatteryThreshold: Int = defaultLowBatteryThreshold
+    ) -> PowerAssertionStatus {
+        guard isEnabled else {
+            return PowerAssertionStatus(isEnabled: false, isHoldingAssertion: false, pausedForLowBattery: false)
+        }
+        if pauseOnLowBattery, isOnBattery, let pct = batteryPercentage, pct <= lowBatteryThreshold {
+            return PowerAssertionStatus(isEnabled: true, isHoldingAssertion: false, pausedForLowBattery: true)
+        }
+        return PowerAssertionStatus(isEnabled: true, isHoldingAssertion: true, pausedForLowBattery: false)
+    }
+}
+
+public protocol PowerAssertionControlling: Sendable {
+    func currentStatus() async -> PowerAssertionStatus
+    func statusStream() async -> AsyncStream<PowerAssertionStatus>
+    func setEnabled(_ enabled: Bool) async
+    func setPauseOnLowBattery(_ enabled: Bool) async
+    nonisolated func releaseSynchronously()
+}

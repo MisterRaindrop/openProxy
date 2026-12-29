@@ -31,6 +31,7 @@ targets:
       - Extension/Sources/NWConnectionByteStream.swift
     dependencies:
       - sdk: SystemExtensions.framework
+      - sdk: IOKit.framework
       # XcodeGen embeds system-extension products in Contents/Library/SystemExtensions.
       - target: OpenProxyExtension
         link: false

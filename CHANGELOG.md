@@ -5,6 +5,13 @@ All notable changes to OpenProxy will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.4] - 2026-12-31
+
+### Fixed
+- **Disconnected Status Clarity & One-Click Reconnect**: Fixed a split-brain UI bug where an unexpected transparent-proxy disconnect with the master switch enabled was displayed as “Paused” (`已暂停`). Both the main window and Menu Bar popover now clearly report **Disconnected (`未连接`)** and provide a one-click **Reconnect (`重新连接`)** action, while preserving distinct **Paused** and **Awaiting App Proxy** states.
+- **Rule Synchronization Races**: Serialized rule synchronization with a stop-aware queue (`TunnelRuleSyncQueue`), checked live controller state before syncing, skipped redundant `applyConfig` calls when startup already applied the latest revision, retried once on transient disconnect races, and ensured `.missingCredentials` still syncs newer revisions.
+- **Bounded Auto-Recovery**: Added bounded automatic reconnection (1.5 s delay, up to 2 attempts per rolling 60 s window, with bounded busy deferral and reassertion-failure tracking across `.connected → .activating → .stopped`) that automatically cancels on intentional pause or quit.
+
 ## [0.2.3] - 2026-12-29
 
 ### Added

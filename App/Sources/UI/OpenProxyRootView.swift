@@ -136,7 +136,8 @@ public struct OpenProxyRootView: View {
                         )
                         Text(viewModel.effectiveStatusLabel)
                             .font(.system(size: 11))
-                            .foregroundStyle(viewModel.isAwaitingAppProxyAssignment ? Color(nsColor: .systemOrange) : .secondary)
+                            .foregroundStyle(viewModel.isAwaitingAppProxyAssignment || viewModel.isTunnelUnexpectedlyDisconnected
+                                ? viewModel.effectiveStatusTone.foregroundColor : .secondary)
                             .lineLimit(1)
                             .truncationMode(.tail)
                     }
@@ -296,7 +297,7 @@ public struct OpenProxyRootView: View {
             )
             Text(viewModel.effectiveFooterExtensionText)
                 .font(.system(size: 11))
-                .foregroundStyle(.secondary)
+                .foregroundStyle(viewModel.isTunnelUnexpectedlyDisconnected ? viewModel.effectiveStatusTone.foregroundColor : .secondary)
                 .lineLimit(1)
             Spacer()
             Text(verbatim: Self.appVersionLabel)
@@ -358,6 +359,19 @@ public struct OpenProxyRootView: View {
     }
 
     private var activeGuidanceBanner: GuidanceBannerModel? {
+        if viewModel.isTunnelUnexpectedlyDisconnected {
+            return GuidanceBannerModel(
+                tone: viewModel.effectiveStatusTone,
+                icon: "network.slash",
+                title: L10n.proxyDisconnected,
+                message: L10n.reconnectHint,
+                primaryLabel: L10n.reconnect,
+                primaryAction: { Task { await viewModel.reconnectTunnel() } },
+                secondaryLabel: nil,
+                secondaryAction: nil
+            )
+        }
+
         if viewModel.isAwaitingAppProxyAssignment {
             let needsProxyFirst = viewModel.config.proxies.isEmpty
             return GuidanceBannerModel(
@@ -495,7 +509,7 @@ public struct OpenProxyRootView: View {
                     Button(primaryLabel, action: primaryAction)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
-                        .disabled(viewModel.isBusyWithExtension)
+                        .disabled(viewModel.isBusyWithExtension || (viewModel.isTunnelUnexpectedlyDisconnected && viewModel.isSyncingConfig))
                 }
             }
         }

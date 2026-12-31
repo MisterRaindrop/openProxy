@@ -28,7 +28,7 @@ public enum TunnelState: Sendable, Equatable {
         case .needsVPNPermission: return "待允许网络配置"
         case .activating: return "激活中…"
         case .needsRestart: return "需重启生效"
-        case .stopped: return "已暂停"
+        case .stopped: return "未连接"
         case .connected: return "运行中"
         case .missingCredentials: return "缺少代理凭证"
         case .error: return "异常"

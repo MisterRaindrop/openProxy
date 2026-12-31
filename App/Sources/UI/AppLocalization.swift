@@ -81,6 +81,13 @@ public enum L10n {
     public static func t(_ zh: String, _ en: String) -> String {
         LanguageManager.shared.isEnglish ? en : zh
     }
+
+    public static var reconnect: String { t("重新连接", "Reconnect") }
+    public static var proxyDisconnected: String { t("透明代理未连接", "Proxy Disconnected") }
+    public static var reconnectHint: String {
+        t("总开关已开启，但分流规则尚未生效。请重新连接透明代理。",
+          "The master switch is on, but routing rules are inactive. Reconnect the proxy to apply them.")
+    }
 }
 
 // MARK: - OpenProxyCore Model Localization Extensions
@@ -100,7 +107,7 @@ public extension TunnelState {
         case .needsRestart:
             return L10n.t("需重启生效", "Restart Needed")
         case .stopped:
-            return L10n.t("已暂停", "Paused")
+            return L10n.t("未连接", "Disconnected")
         case .connected:
             return L10n.t("运行中", "Running")
         case .missingCredentials:
@@ -139,10 +146,8 @@ public extension TunnelState {
                 "The system extension was updated or replaced. Restart macOS or re-activate to finish switching."
             )
         case .stopped:
-            return L10n.t(
-                "透明代理已暂停，所有应用当前均走 macOS 系统默认网络路径。",
-                "Transparent proxy is paused. All apps currently use the macOS system default network path."
-            )
+            return L10n.t("透明代理未运行，当前使用 macOS 默认网络路径。",
+                          "The proxy is inactive. Apps use the default macOS network path.")
         case .connected(let appliedRevision, _):
             return L10n.t(
                 "系统透明代理运行正常（已生效规则版本 r\(appliedRevision)）。",

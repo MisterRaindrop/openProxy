@@ -8,12 +8,11 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
     }
 
     private enum BridgeError: LocalizedError {
-        case busy, stopped, timedOut, unexpectedReply, staleRevision, rejected
+        case busy, timedOut, unexpectedReply, staleRevision, rejected
 
         var errorDescription: String? {
             switch self {
             case .busy: "透明代理正在切换状态，请稍后重试"
-            case .stopped: "透明代理未连接"
             case .timedOut: "等待透明代理响应超时"
             case .unexpectedReply: "扩展响应与当前会话不匹配"
             case .staleRevision: "配置版本落后于当前会话"
@@ -60,8 +59,15 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
     var currentState: TunnelState {
         get async {
             await restoreIfNeeded()
+            refreshConnectionStatus()
             return state
         }
+    }
+
+    // An IPC operation can observe the disconnect before NEVPNStatusDidChange arrives.
+    private func refreshConnectionStatus() {
+        guard phase == .connected, let status = manager?.connection.status, status != .connected else { return }
+        statusChanged(status, run: runID)
     }
 
     func stateStream() async -> AsyncStream<TunnelState> {
@@ -176,11 +182,14 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
     }
 
     func startTunnel(config: RoutingConfig) async throws {
+        try Task.checkCancellation()
         guard config.hasAnyEnabledProxyRule else {
             emergencyStop()
             return
         }
+        refreshConnectionStatus()
         if phase == .connected {
+            if case .connected(let applied, _) = state, applied >= config.revision { return }
             guard try await applyConfig(config).accepted else { throw BridgeError.rejected }
             return
         }
@@ -235,7 +244,11 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
             try await connect(manager, options: options, run: id)
         } catch {
             if runID == id {
-                endRun(state == .needsVPNPermission ? .needsVPNPermission : .error(error.localizedDescription))
+                // Keep the reconnect action available after a failed start.
+                endRun(state == .needsVPNPermission ? .needsVPNPermission : .stopped)
+            }
+            if error as? TunnelControlError == .stopped {
+                throw TunnelControlError.disconnectedDuringStartup
             }
             throw error
         }
@@ -280,7 +293,10 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
             try connection.startVPNTunnel(options: options)
         }
         // Cover an already running provider and a transition during observer registration.
-        if connection.status == .connected { statusChanged(.connected, run: id) }
+        let status = connection.status
+        if status == .connected || options == nil {
+            statusChanged(status, run: id)
+        }
         try await Self.receive(ready, timeout: .seconds(30))
         try checkRun(id)
     }
@@ -321,7 +337,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
         } catch {
             if !Task.isCancelled, runID == id, phase == .connected {
                 startup?.finish(throwing: error)
-                endRun(.error(error.localizedDescription))
+                endRun(startup == nil ? .error(error.localizedDescription) : .stopped)
             }
         }
     }
@@ -332,7 +348,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
         pendingEpoch = nil
         sessionID = nil
         appliedUDPEnabled = nil
-        for reply in pending.values { reply.finish(throwing: BridgeError.stopped) }
+        for reply in pending.values { reply.finish(throwing: TunnelControlError.stopped) }
         pending.removeAll()
     }
 
@@ -343,7 +359,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
         statusTask = nil
         if stopConnection { manager?.connection.stopVPNTunnel() }
         invalidateSession()
-        startup?.finish(throwing: BridgeError.stopped)
+        startup?.finish(throwing: TunnelControlError.stopped)
         startup = nil
         desired = nil
         phase = .stopped
@@ -376,7 +392,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
         try Task.checkCancellation()
         guard phase == .connected,
               let session = manager?.connection as? NETunnelProviderSession,
-              session.status == .connected, let desired else { throw BridgeError.stopped }
+              session.status == .connected, let desired else { throw TunnelControlError.stopped }
         let target: UUID?
         if case .hello = payload {
             target = nil // Discover the provider's identity after a restart.
@@ -401,7 +417,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
         let bytes = try await Self.receive(response, timeout: timeout)
         try checkRun(id)
         guard phase == .connected, session.status == .connected,
-              target == nil || sessionID == target else { throw BridgeError.stopped }
+              target == nil || sessionID == target else { throw TunnelControlError.stopped }
         let result = try JSONDecoder().decode(IPCResponse.self, from: bytes)
         if case .error = result { throw BridgeError.rejected }
         return result
@@ -422,7 +438,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
     }
 
     private func hello() async throws -> ProviderHealthInfo {
-        guard let config = desired else { throw BridgeError.stopped }
+        guard let config = desired else { throw TunnelControlError.stopped }
         let epoch = credentialEpoch
         let request = IPCRequest.hello(desiredRevision: config.revision, credentialEpoch: epoch)
         guard case .health(let health) = try await send(request) else { throw BridgeError.unexpectedReply }
@@ -431,7 +447,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
     }
 
     func fetchHealth() async throws -> ProviderHealthInfo {
-        guard phase == .connected else { throw BridgeError.stopped }
+        guard phase == .connected else { throw TunnelControlError.stopped }
         guard startup == nil, pendingEpoch == nil else { throw BridgeError.busy }
         return try await reconcile()
     }
@@ -442,7 +458,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
     }
 
     private func reconcile() async throws -> ProviderHealthInfo {
-        guard let config = desired else { throw BridgeError.stopped }
+        guard let config = desired else { throw TunnelControlError.stopped }
         let health = try await hello()
         guard health.appliedRevision <= config.revision else { throw BridgeError.staleRevision }
         let changed = sessionID != nil && sessionID != health.sessionID
@@ -478,7 +494,7 @@ actor TunnelController: TunnelControlling, ConnectionObserving, TrafficObserving
             return ApplyResult(accepted: true, sessionID: previous, appliedRevision: config.revision,
                                reason: "无启用规则，已自动停用")
         }
-        guard phase == .connected, sessionID != nil else { throw BridgeError.stopped }
+        guard phase == .connected, sessionID != nil else { throw TunnelControlError.stopped }
         var config = config
         config.ownerUID = getuid()
         if let desired, desired.revision == config.revision, desired != config {

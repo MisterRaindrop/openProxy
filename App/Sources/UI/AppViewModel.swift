@@ -193,7 +193,8 @@ public final class AppViewModel {
         }
     }
     public var healthInfo: ProviderHealthInfo?
-    public var isSyncingConfig: Bool = false
+    private var pendingConfigSaves = 0
+    public var isSyncingConfig: Bool { pendingConfigSaves > 0 }
     public var isLaunchAtLoginEnabled: Bool = false
     public var keepInMenuBarOnClose: Bool = MenuBarPreferences.keepInMenuBarOnClose
     public var keepSystemAwake: Bool = KeepAwakePreferences.keepSystemAwake
@@ -294,6 +295,12 @@ public final class AppViewModel {
     // MARK: - Internal Tasks
 
     private var hasStarted = false
+    private var isShuttingDown = false
+    private let ruleSync = TunnelRuleSyncQueue()
+    private var isIntentionallyStoppingTunnel: Bool { isShuttingDown || ruleSync.isStopping }
+    private var autoReconnectTask: Task<Void, Never>?
+    private var reconnectPolicy = TunnelReconnectPolicy()
+    private var syncingTunnelRevision: UInt64?
     private var stateObservationTask: Task<Void, Never>?
     private var sshStateObservationTask: Task<Void, Never>?
     private var singBoxStateObservationTask: Task<Void, Never>?
@@ -350,17 +357,26 @@ public final class AppViewModel {
 
     /// True when master switch is ON and tunnel is stopped simply because no enabled app/domain rule routes through a proxy/block yet.
     public var isAwaitingAppProxyAssignment: Bool {
-        config.isMasterEnabled && !config.hasAnyEnabledProxyRule && tunnelState == .stopped
+        tunnelState.stopReason(for: config) == .awaitingProxy
+    }
+
+    public var isTunnelUnexpectedlyDisconnected: Bool {
+        tunnelState.stopReason(for: config) == .disconnected
     }
 
     public var effectiveStatusLabel: String {
-        if isAwaitingAppProxyAssignment {
+        switch tunnelState.stopReason(for: config) {
+        case .paused:
+            return L10n.t("已暂停", "Paused")
+        case .awaitingProxy:
             return L10n.t("待为应用指定代理", "Awaiting App Proxy")
+        case .disconnected, nil:
+            return tunnelState.localizedShortLabel
         }
-        return tunnelState.localizedShortLabel
     }
 
     public var effectiveStatusTone: StatusTone {
+        if isTunnelUnexpectedlyDisconnected { return .red }
         if isAwaitingAppProxyAssignment {
             return .amber
         }
@@ -372,6 +388,7 @@ public final class AppViewModel {
     }
 
     public var effectiveFooterExtensionText: String {
+        if isTunnelUnexpectedlyDisconnected { return L10n.proxyDisconnected }
         if isAwaitingAppProxyAssignment {
             return L10n.t("待为应用指定代理", "Awaiting App Proxy")
         }
@@ -470,7 +487,7 @@ public final class AppViewModel {
     // MARK: - Lifecycle
 
     public func start() async {
-        guard !hasStarted else { return }
+        guard !hasStarted, !isShuttingDown else { return }
         hasStarted = true
 
         isLaunchAtLoginEnabled = launchAtLogin.isEnabled
@@ -516,6 +533,7 @@ public final class AppViewModel {
             }
         }
 
+        guard !isShuttingDown else { return }
         stateObservationTask?.cancel()
         stateObservationTask = Task { [weak self] in
             guard let self else { return }
@@ -557,20 +575,16 @@ public final class AppViewModel {
         schedulePowerAssertionSync(showResultToast: false)
         await powerAssertionSyncTask?.value
 
-        var readyToReconcile = true
-        if tunnelState.isRunning {
-            await refreshHealthQuietly()
-            if appliedRevision < desiredRevision {
-                readyToReconcile = await pushConfigToTunnelIfReady()
-            }
-        } else if case .stopped = tunnelState, config.hasAnyEnabledProxyRule {
-            readyToReconcile = await pushConfigToTunnelIfReady()
+        if tunnelState.isRunning { await refreshHealthQuietly() }
+        if isTunnelUnexpectedlyDisconnected || needsRuleSync {
+            _ = await requestTunnelSync().value
+        } else {
+            await reconcileManagedTunnels()
         }
-        if readyToReconcile { await reconcileManagedTunnels() }
         if let migrationError { bannerErrorMessage = migrationError }
         if trafficLedgerLoadFailed, bannerErrorMessage == nil { bannerErrorMessage = unreadableLedgerMessage }
 
-        if trafficObserver != nil {
+        if !isShuttingDown, trafficObserver != nil {
             trafficPollingTask = Task { [weak self] in
                 while !Task.isCancelled && self != nil {
                     if let self, self.tunnelState.isRunning {
@@ -583,6 +597,10 @@ public final class AppViewModel {
     }
 
     public func stopObserving() {
+        isShuttingDown = true
+        ruleSync.cancel()
+        reconnectPolicy.endSession()
+        cancelAutoReconnect()
         stateObservationTask?.cancel()
         stateObservationTask = nil
         sshStateObservationTask?.cancel()
@@ -611,6 +629,8 @@ public final class AppViewModel {
     }
 
     private func stopAllTunnels() async {
+        beginIntentionalStop()
+        defer { ruleSync.endStop() }
         await sshTunnels.stopAll()
         await singBoxTunnels.stopAll()
         do {
@@ -621,10 +641,58 @@ public final class AppViewModel {
         healthInfo = nil
     }
 
+    private func beginIntentionalStop() {
+        ruleSync.beginStop()
+        reconnectPolicy.endSession()
+        cancelAutoReconnect()
+    }
+
+    private func cancelAutoReconnect() {
+        autoReconnectTask?.cancel()
+        autoReconnectTask = nil
+        reconnectPolicy.resetDeferrals()
+    }
+
+    private var isReconnectBusy: Bool {
+        isBusyWithExtension || isSyncingConfig || ruleSync.isSyncing
+    }
+
+    private func scheduleAutoReconnect() {
+        guard autoReconnectTask == nil else { return }
+        autoReconnectTask = Task { [weak self, tunnel] in
+            do {
+                try await Task.sleep(for: TunnelReconnectPolicy.delay)
+            } catch { return }
+            let liveState = await tunnel.currentState
+            guard let self, !Task.isCancelled else { return }
+            self.autoReconnectTask = nil
+            guard liveState == .stopped, self.isTunnelUnexpectedlyDisconnected,
+                  !self.isIntentionallyStoppingTunnel else { return }
+            switch self.reconnectPolicy.nextAction(isBusy: self.isReconnectBusy) {
+            case .wait: self.scheduleAutoReconnect()
+            case .reconnect: await self.reconnectTunnel()
+            case .exhausted: break
+            }
+        }
+    }
+
+    private func refreshTunnelState() async {
+        let liveState = await tunnel.currentState
+        if liveState != tunnelState { await handleTunnelStateUpdate(liveState) }
+    }
+
     private func handleTunnelStateUpdate(_ newState: TunnelState) async {
         let previous = tunnelState
         tunnelState = newState
         updateAppliedRevision(from: newState)
+        let disconnected = reconnectPolicy.didDisconnect(
+            from: previous, to: newState, config: config, intentionallyStopping: isIntentionallyStoppingTunnel
+        )
+        if !isTunnelUnexpectedlyDisconnected {
+            cancelAutoReconnect()
+        } else if disconnected {
+            scheduleAutoReconnect()
+        }
         if case .connected(_, let sessionID) = newState {
             // Same-session config changes sync after applyConfig returns.
             if case .connected(_, sessionID) = previous { return }
@@ -636,13 +704,32 @@ public final class AppViewModel {
             }
             await refreshHealthQuietly()
         } else if !newState.isRunning {
+            healthInfo = nil
             syncedTrafficPeriods.removeAll()
         }
+        guard newState == tunnelState, !isIntentionallyStoppingTunnel else { return }
+        if disconnected {
+            await reconcileManagedTunnels()
+        } else if newState.isRunning, newState != previous, syncingTunnelRevision != config.revision {
+            if needsRuleSync {
+                // A refresh inside the worker can deliver this event.
+                requestTunnelSync()
+            } else if !previous.isRunning {
+                await reconcileManagedTunnels()
+            }
+        }
+    }
+
+    private var needsRuleSync: Bool {
+        tunnelState.needsRuleSync(for: config, appliedRevision: appliedRevision == 0 ? nil : appliedRevision)
     }
 
     private func updateAppliedRevision(from state: TunnelState) {
         if case .connected(let applied, _) = state {
             appliedRevision = applied
+        } else if !state.isRunning {
+            // A previous session cannot confirm the next session's rules.
+            appliedRevision = 0
         }
     }
 
@@ -895,8 +982,8 @@ public final class AppViewModel {
         afterSave: () async -> Void = {},
         _ mutate: (inout RoutingConfig) -> Void
     ) async -> Bool {
-        isSyncingConfig = true
-        defer { isSyncingConfig = false }
+        pendingConfigSaves += 1
+        defer { pendingConfigSaves -= 1 }
 
         var updated = config
         mutate(&updated)
@@ -905,6 +992,7 @@ public final class AppViewModel {
         }
         updated.ownerUID = getuid()
         updated.revision = max(config.revision + 1, desiredRevision + 1)
+        if !updated.hasAnyEnabledProxyRule { cancelAutoReconnect() }
 
         do {
             let saved = try await saveConfigWithCredentials(updated, proxyPassword: proxyPassword)
@@ -925,10 +1013,7 @@ public final class AppViewModel {
             await stopAllTunnels()
             return true
         }
-        // Publish remote endpoints to the extension's bypass filter before launching tunnels.
-        if await pushConfigToTunnelIfReady() {
-            await reconcileManagedTunnels()
-        }
+        _ = await requestTunnelSync().value
         return true
     }
 
@@ -959,16 +1044,20 @@ public final class AppViewModel {
     }
 
     private func desiredActiveManagedTunnelProxies(matching kind: (ProxyEndpoint) -> Bool) -> [ProxyEndpoint] {
-        config.proxies.filter { proxy in
+        // Keep manual connections independent. Resume automatic upstreams once
+        // the provider has installed the bypass targets for the active rules.
+        let automatic = config.isMasterEnabled && (!config.hasAnyEnabledProxyRule || tunnelState.isRunning)
+        return config.proxies.filter { proxy in
             guard kind(proxy) else { return false }
             if manuallyPausedSSHTunnelIDs.contains(proxy.id) || quotaBlocksManagedTunnel(proxy) {
                 return false
             }
-            return config.isMasterEnabled || manuallyStartedSSHTunnelIDs.contains(proxy.id)
+            return automatic || manuallyStartedSSHTunnelIDs.contains(proxy.id)
         }
     }
 
     private func reconcileManagedTunnels() async {
+        guard !isIntentionallyStoppingTunnel, !Task.isCancelled else { return }
         let revision = config.revision
         let validManagedIDs = Set(config.proxies.filter(\.isManagedTunnel).map(\.id))
         manuallyStartedSSHTunnelIDs.formIntersection(validManagedIDs)
@@ -977,7 +1066,7 @@ public final class AppViewModel {
         let activeSSH = desiredActiveManagedTunnelProxies(matching: \.isSSHTunnel)
         await sshTunnels.reconcile(activeProxies: activeSSH)
         // A newer save must publish its own bypass targets first.
-        guard revision == config.revision else { return }
+        guard revision == config.revision, !isIntentionallyStoppingTunnel, !Task.isCancelled else { return }
         // Quota or manual intent may have changed while awaiting the SSH manager.
         let activeSingBox = desiredActiveManagedTunnelProxies(matching: \.isSingBoxTunnel)
         await singBoxTunnels.reconcile(activeProxies: activeSingBox)
@@ -1063,58 +1152,136 @@ public final class AppViewModel {
     }
 
     @discardableResult
-    private func pushConfigToTunnelIfReady() async -> Bool {
-        switch tunnelState {
-        case .notInstalled, .needsExtensionApproval, .needsVPNPermission, .needsRestart:
+    private func requestTunnelSync() -> Task<Bool, Never> {
+        ruleSync.request { [weak self] in
+            guard let self, await self.pushConfigToTunnelIfReady() else { return false }
+            // Publish bypass targets before launching the latest managed upstreams.
+            await self.reconcileManagedTunnels()
             return true
-        case .activating:
-            return false
-        case .stopped, .connected, .missingCredentials, .error:
-            break
+        }
+    }
+
+    private func pushConfigToTunnelIfReady() async -> Bool {
+        let pending = config
+        func isCurrent() -> Bool {
+            !Task.isCancelled && !isIntentionallyStoppingTunnel && pending.revision == config.revision
+        }
+        func finishDeferredSync() -> Bool {
+            // The stream can deliver a running session while a live read is
+            // still returning .activating. Its same-revision callback was suppressed.
+            if needsRuleSync {
+                requestTunnelSync()
+                return false
+            }
+            return !tunnelState.isTransitioning && !isTunnelUnexpectedlyDisconnected
         }
 
-        do {
-            let pending = config
-            if pending.hasAnyEnabledProxyRule {
-                if !tunnelState.isRunning {
-                    try await tunnel.startTunnel(config: pending)
-                }
-                let result = try await tunnel.applyConfig(pending)
-                appliedRevision = result.appliedRevision
-                guard result.accepted, result.appliedRevision == pending.revision else {
-                    bannerErrorMessage = result.reason ?? L10n.t("配置未生效", "Configuration was not applied")
-                    return false
-                }
-                bannerErrorMessage = trafficLedgerLoadFailed ? unreadableLedgerMessage : nil
+        guard isCurrent() else { return false }
+        syncingTunnelRevision = pending.revision
+        defer { syncingTunnelRevision = nil }
+
+        guard pending.hasAnyEnabledProxyRule else {
+            cancelAutoReconnect()
+            let liveState = await tunnel.currentState
+            guard isCurrent() else { return false }
+            if liveState.isRunning {
+                beginIntentionalStop()
+                defer { ruleSync.endStop() }
                 await refreshTrafficUsageNow()
-                await syncTrafficBaselinesToExtension()
-            } else if tunnelState.isRunning {
-                await refreshTrafficUsageNow()
+                guard pending.revision == config.revision else { return false }
                 if let result = try? await tunnel.applyConfig(pending) {
                     appliedRevision = result.appliedRevision
                 }
+                guard pending.revision == config.revision else { return false }
                 do {
                     try await tunnel.stopTunnel()
                 } catch {
                     await tunnel.emergencyStop()
                 }
                 healthInfo = nil
-                bannerErrorMessage = trafficLedgerLoadFailed ? unreadableLedgerMessage : nil
+            } else {
+                // Let the first running update consume a change made during startup.
+                syncingTunnelRevision = nil
             }
-            return pending.revision == config.revision
+            await refreshTunnelState()
+            guard isCurrent() else { return false }
+            bannerErrorMessage = trafficLedgerLoadFailed ? unreadableLedgerMessage : nil
+            return liveState.isRunning ? !tunnelState.isTransitioning : finishDeferredSync()
+        }
+
+        do {
+            let result = try await tunnel.synchronizeEnabledRules(pending) {
+                isCurrent() && self.config.hasAnyEnabledProxyRule
+            }
+            if result == nil, isCurrent() { syncingTunnelRevision = nil }
+            await refreshTunnelState()
+            guard isCurrent() else { return false }
+            // Installation, approval and restart prompts own their own guidance.
+            guard let result else { return finishDeferredSync() }
+            guard result.accepted, result.appliedRevision >= pending.revision else {
+                bannerErrorMessage = result.reason ?? L10n.t("配置未生效", "Configuration was not applied")
+                return false
+            }
+            guard tunnelState.isRunning else { return false }
+            if case .missingCredentials = tunnelState { appliedRevision = result.appliedRevision }
+            bannerErrorMessage = trafficLedgerLoadFailed ? unreadableLedgerMessage : nil
+            await refreshTrafficUsageNow()
+            await syncTrafficBaselinesToExtension()
+            return isCurrent() && tunnelState.isRunning
         } catch {
-            bannerErrorMessage = L10n.t(
-                "同步规则至系统扩展失败：\(error.localizedDescription)",
-                "Failed to sync rules to system extension: \(error.localizedDescription)"
-            )
+            await refreshTunnelState()
+            guard isCurrent(), config.hasAnyEnabledProxyRule else { return false }
+            if error as? TunnelControlError == .disconnectedDuringStartup {
+                bannerErrorMessage = L10n.t(
+                    "透明代理在启动时断开，请检查网络扩展权限后重新连接。",
+                    "The proxy disconnected during startup. Check network extension permissions and reconnect."
+                )
+            } else if error as? TunnelControlError == .stopped {
+                bannerErrorMessage = L10n.t(
+                    "同步规则时透明代理已断开，请重新连接以应用规则。",
+                    "The proxy disconnected while syncing rules. Reconnect to apply them."
+                )
+            } else if isTunnelUnexpectedlyDisconnected {
+                bannerErrorMessage = L10n.t(
+                    "无法连接透明代理，请重新连接。\(error.localizedDescription)",
+                    "Could not connect to the proxy. Try reconnecting. \(error.localizedDescription)"
+                )
+            } else {
+                bannerErrorMessage = L10n.t(
+                    "同步规则至系统扩展失败：\(error.localizedDescription)",
+                    "Failed to sync rules to system extension: \(error.localizedDescription)"
+                )
+            }
             return false
+        }
+    }
+
+    public func reconnectTunnel() async {
+        guard !isIntentionallyStoppingTunnel, !isReconnectBusy, config.hasAnyEnabledProxyRule else { return }
+        cancelAutoReconnect()
+        isBusyWithExtension = true
+        defer { isBusyWithExtension = false }
+        bannerErrorMessage = trafficLedgerLoadFailed ? unreadableLedgerMessage : nil
+        let revision = config.revision
+        let ready = await requestTunnelSync().value
+        guard !isIntentionallyStoppingTunnel, !Task.isCancelled, revision == config.revision else { return }
+        if !ready && isTunnelUnexpectedlyDisconnected { await reconcileManagedTunnels() }
+        guard !isIntentionallyStoppingTunnel, revision == config.revision else { return }
+        if ready, case .connected = tunnelState {
+            showToast(L10n.t("透明代理已重新连接", "Proxy reconnected"))
+        } else if bannerErrorMessage == nil {
+            showToast(L10n.t("当前状态：\(effectiveStatusLabel)", "Current status: \(effectiveStatusLabel)"))
         }
     }
 
     // MARK: - Master Toggle & Apps Management
 
     public func setMasterEnabled(_ enabled: Bool) async {
-        if !enabled { manuallyStartedSSHTunnelIDs.removeAll() }
+        if !enabled {
+            beginIntentionalStop()
+            manuallyStartedSSHTunnelIDs.removeAll()
+        }
+        defer { if !enabled { ruleSync.endStop() } }
         let didSave = await persistAndApply(pausing: !enabled, afterSave: {
             if enabled { manuallyPausedSSHTunnelIDs.removeAll() }
         }) { cfg in
@@ -2168,8 +2335,8 @@ public final class AppViewModel {
         let extensionNeedsAttention = config.hasAnyEnabledProxyRule && (!tunnelState.isRunning || appliedRevision < desiredRevision)
         if extensionNeedsAttention {
             let syncReason = bannerErrorMessage ?? L10n.t(
-                "规则已保存（\(summaryText)），但系统扩展当前状态为「\(tunnelState.localizedShortLabel)」，尚未实时生效",
-                "Rules saved (\(summaryText)), but the system extension is currently \"\(tunnelState.localizedShortLabel)\" and has not applied them yet"
+                "规则已保存（\(summaryText)），但系统扩展当前状态为「\(effectiveStatusLabel)」，尚未实时生效",
+                "Rules saved (\(summaryText)), but the system extension is currently \"\(effectiveStatusLabel)\" and has not applied them yet"
             )
             showToast(L10n.t("规则已保存（\(summaryText)），待系统扩展就绪后生效", "Rules saved (\(summaryText)), pending extension activation"))
             return .savedPendingSync(
@@ -2858,7 +3025,7 @@ public final class AppViewModel {
             try await tunnel.installAndActivateExtension()
             showToast(L10n.t("已提交系统扩展激活请求", "Submitted system extension activation request"))
             if config.hasAnyEnabledProxyRule {
-                await pushConfigToTunnelIfReady()
+                _ = await requestTunnelSync().value
             }
         } catch {
             bannerErrorMessage = L10n.t(
@@ -2872,8 +3039,7 @@ public final class AppViewModel {
         isBusyWithExtension = true
         defer { isBusyWithExtension = false }
 
-        tunnelState = await tunnel.currentState
-        updateAppliedRevision(from: tunnelState)
+        await refreshTunnelState()
 
         do {
             let info = try await tunnel.fetchHealth()
@@ -2903,6 +3069,8 @@ public final class AppViewModel {
     }
 
     public func uninstallExtension() async {
+        beginIntentionalStop()
+        defer { ruleSync.endStop() }
         isBusyWithExtension = true
         defer { isBusyWithExtension = false }
 
@@ -2922,6 +3090,8 @@ public final class AppViewModel {
     /// Emergency stop does NOT depend on extension responsiveness; immediately tears down tunnel
     /// and restores macOS system default network path.
     public func emergencyStop() async {
+        beginIntentionalStop()
+        defer { ruleSync.endStop() }
         manuallyStartedSSHTunnelIDs.removeAll()
         manuallyPausedSSHTunnelIDs.removeAll()
         await sshTunnels.stopAll()

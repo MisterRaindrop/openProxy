@@ -19,7 +19,9 @@ public struct MenuBarPopoverView: View {
                 keepAwakeQuickBar
             }
 
-            if viewModel.tunnelState.isCriticalAlert {
+            if viewModel.isTunnelUnexpectedlyDisconnected {
+                disconnectedBanner
+            } else if viewModel.tunnelState.isCriticalAlert {
                 criticalAlertBanner
             } else if viewModel.isAwaitingAppProxyAssignment {
                 awaitingProxyBanner
@@ -57,7 +59,8 @@ public struct MenuBarPopoverView: View {
                         )
                         Text("OpenProxy · \(viewModel.effectiveStatusLabel)")
                             .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(viewModel.isAwaitingAppProxyAssignment ? Color(nsColor: .systemOrange) : .primary)
+                            .foregroundStyle(viewModel.isAwaitingAppProxyAssignment || viewModel.isTunnelUnexpectedlyDisconnected
+                                ? viewModel.effectiveStatusTone.foregroundColor : .primary)
                             .lineLimit(1)
                     }
                     Text(L10n.t(
@@ -282,6 +285,24 @@ public struct MenuBarPopoverView: View {
             "防止 macOS 空闲休眠（允许显示器熄灭），可在设置中配置低电量自动暂停与合盖指引",
             "Prevents macOS idle sleep (display can still sleep). Configure low-battery pause and lid-closed guide in Settings."
         ))
+    }
+
+    private var disconnectedBanner: some View {
+        HStack(spacing: 8) {
+            Label(L10n.proxyDisconnected, systemImage: "network.slash")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(viewModel.effectiveStatusTone.foregroundColor)
+            Spacer()
+            Button(L10n.reconnect) {
+                Task { await viewModel.reconnectTunnel() }
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(viewModel.isBusyWithExtension || viewModel.isSyncingConfig)
+        }
+        .padding(8)
+        .background(viewModel.effectiveStatusTone.backgroundColor)
+        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: - Awaiting Proxy Assignment Hint
